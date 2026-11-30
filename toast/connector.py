@@ -37,6 +37,13 @@ from endpoints import (
     process_item_fulfillments,
 )
 
+# op.checkpoint() is what flushes buffered upserts/deletes to the destination - without
+# a checkpoint partway through a large restaurant list, every row upserted for every
+# restaurant in the pass sits buffered in memory until the single end-of-pass checkpoint.
+# Confirmed via a real `fivetran debug` run against TopGolf's 109 restaurants: it OOM'd
+# at restaurant 64/109 (4.75 GB, limit 4 GB) with only that end-of-pass checkpoint.
+RESTAURANTS_PER_CHECKPOINT = 10
+
 
 def validate_configuration(configuration: dict):
     """
@@ -112,7 +119,7 @@ def update(configuration: dict, state: dict):
         else:
             endpoints_previously_synced = []
 
-        log.debug(state)
+        log.debug(f"state: {repr(state)}")
 
         sync_succeeded = False
         try:
@@ -344,6 +351,16 @@ def sync_items(
                 process_fn(
                     base_url, headers, endpoint, table_name, id, ep_params, configuration, state
                 )
+
+            # Checkpoint periodically within the pass so buffered upserts are flushed
+            # before they accumulate past the connector's memory limit - see
+            # RESTAURANTS_PER_CHECKPOINT above. Safe to checkpoint here even though this
+            # pass's cursors (endpoint_ts, item_fulfillment_last_synced_date) haven't
+            # advanced yet (that happens once below, after the full loop): a crash after
+            # this point just redoes this pass's same window on the next run, which is
+            # idempotent (upserts), not partial or missing data.
+            if (index + 1) % RESTAURANTS_PER_CHECKPOINT == 0:
+                op.checkpoint(state)
 
         # Advance every endpoint's cursor once per pass, after all restaurants in this
         # pass are done - not per restaurant, for the same reason the computation above
