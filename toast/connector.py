@@ -352,14 +352,14 @@ def sync_items(
                     base_url, headers, endpoint, table_name, id, ep_params, configuration, state
                 )
 
-            # Checkpoint periodically within the pass so buffered upserts are flushed
-            # before they accumulate past the connector's memory limit - see
-            # RESTAURANTS_PER_CHECKPOINT above. Safe to checkpoint here even though this
-            # pass's cursors (endpoint_ts, item_fulfillment_last_synced_date) haven't
-            # advanced yet (that happens once below, after the full loop): a crash after
-            # this point just redoes this pass's same window on the next run, which is
-            # idempotent (upserts), not partial or missing data.
             if (index + 1) % RESTAURANTS_PER_CHECKPOINT == 0:
+                # Checkpoint periodically within the pass so buffered upserts are flushed
+                # before they accumulate past the connector's memory limit - see
+                # RESTAURANTS_PER_CHECKPOINT above. Safe to checkpoint here even though
+                # this pass's cursors (endpoint_ts, item_fulfillment_last_synced_date)
+                # haven't advanced yet (that happens once below, after the full loop): a
+                # crash after this point just redoes this pass's same window on the next
+                # run, which is idempotent (upserts), not partial or missing data.
                 op.checkpoint(state)
 
         # Advance every endpoint's cursor once per pass, after all restaurants in this
