@@ -76,6 +76,7 @@ def update(configuration: dict, state: dict):
     :param configuration: a dictionary that holds the configuration settings for the connector.
     :param state: a dictionary contains whatever state you have chosen to checkpoint during the prior sync
     """
+    log.warning("Example: SaaS & APIs : Toast Connector")
 
     try:
         validate_configuration(configuration)
