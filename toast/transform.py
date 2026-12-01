@@ -222,6 +222,7 @@ def process_child(parent, table_name, id_field_name, id_field):
             p.pop("payments", None)
         p = stringify_lists(p)
         p = replace_guid_with_id(p)
+        # Upsert the (possibly child) row after all field normalization above has run.
         op.upsert(table=table_name, data=p)
         # need to also handle deletes here, for child tables and their children
         # (e.g. orders_check and orders_check_selection)

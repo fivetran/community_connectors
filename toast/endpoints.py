@@ -70,6 +70,7 @@ def process_config(
                 o = stringify_lists(o)
                 o["restaurant_id"] = rst_id
                 o = replace_guid_with_id(o)
+                # Upsert each config row after field normalization above has run.
                 op.upsert(table=table_name, data=o)
 
             if next_token:
@@ -153,6 +154,7 @@ def process_labor(base_url, headers, endpoint, table_name, rst_id, params, confi
             o = stringify_lists(o)
             o["restaurant_id"] = rst_id
             o = replace_guid_with_id(o)
+            # Upsert each row after field normalization above has run.
             op.upsert(table=table_name, data=o)
 
             if o.get("deleted") and "id" in o:
@@ -217,6 +219,7 @@ def process_cash(base_url, headers, endpoint, table_name, rst_id, params, config
                 o = flatten_fields(fields_to_flatten[table_name], o)
                 o["restaurant_id"] = rst_id
                 o = replace_guid_with_id(o)
+                # Upsert each row after field normalization above has run.
                 op.upsert(table=table_name, data=o)
 
     except Exception as e:
@@ -285,6 +288,7 @@ def process_orders(base_url, headers, endpoint, table_name, rst_id, params, conf
                 order.pop("checks", None)
                 order = stringify_lists(order)
                 order = replace_guid_with_id(order)
+                # Upsert the order row after all field normalization above has run.
                 op.upsert(table=table_name, data=order)
 
                 if order.get("deleted") and "id" in order:
@@ -324,6 +328,7 @@ def process_payments(order):
         for check in order["checks"]:
             if "payments" in check:
                 for payment in check["payments"]:
+                    # Upsert the check/payment join row linking this payment to its check and order.
                     op.upsert(
                         table="orders_check_payment",
                         data={
@@ -336,6 +341,7 @@ def process_payments(order):
                     payment["restaurant_id"] = order["restaurant_id"]
                     process_void_info(payment)
                     payment = replace_guid_with_id(payment)
+                    # Upsert the payment row itself after all field normalization above has run.
                     op.upsert(table="payment", data=payment)
 
 
@@ -347,6 +353,7 @@ def process_pricing_features(order):
     """
     if "pricingFeatures" in order and order["pricingFeatures"]:
         for feature in order["pricingFeatures"]:
+            # Upsert one orders_pricing_feature row per feature on this order.
             op.upsert(
                 table="orders_pricing_feature",
                 data={"orders_id": order["guid"], "pricing_feature": feature},
@@ -436,6 +443,7 @@ def process_prep_stations(base_url, headers, rst_id, configuration, state):
                 )
 
                 for connected in ps.pop("connectedPrepStations", None) or []:
+                    # Upsert the join row for each prep station this one is connected to.
                     op.upsert(
                         table="prep_station_connected_prep_station",
                         data={
@@ -447,6 +455,7 @@ def process_prep_stations(base_url, headers, rst_id, configuration, state):
                     )
 
                 ps = replace_guid_with_id(ps)
+                # Upsert the prep station row itself after its join rows above.
                 op.upsert(table="prep_station", data=ps)
 
             if next_token:
@@ -507,6 +516,7 @@ def process_item_fulfillments(base_url, headers, rst_id, business_date, configur
             item["ticket_fired_at"] = item.pop("ticketFiredAt", None)
             item["item_fulfilled_at"] = item.pop("itemFulfilledAt", None)
             item["item_started_at"] = item.pop("itemStartedAt", None)
+            # Upsert the item_fulfillment row after all field renames above have run.
             op.upsert(table="item_fulfillment", data=item)
 
     except Exception as e:

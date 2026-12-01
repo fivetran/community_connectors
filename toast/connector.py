@@ -146,6 +146,8 @@ def update(configuration: dict, state: dict):
             # completed, so a mid-pass failure can never get flushed as if it were done.
             if state.pop("_needs_token_push", False):
                 if push_token_to_fivetran(configuration, state) and sync_succeeded:
+                    # Persist last_token_refresh_time now that the push succeeded and
+                    # this sync's own data is already checkpointed.
                     op.checkpoint(state)
 
         # If this line is missing from a sync's logs, the sync did not reach the end of
@@ -297,6 +299,7 @@ def sync_items(
             for old_name, new_name in rename_fields:
                 r[new_name] = r.pop(old_name)
             log.info(f"***** starting restaurant {id}, {index + 1} of {restaurant_count} ***** ")
+            # Upsert the restaurant row itself before processing any of its child endpoints below.
             op.upsert(table="restaurant", data=r)
 
             if r.get("deleted") and "id" in r:
@@ -397,6 +400,7 @@ def sync_items(
         state.pop("synced_endpoints", None)
 
         log.debug(f"state updated, new state: {repr(state)}")
+        # Save the progress by checkpointing the state now that this pass has fully completed.
         op.checkpoint(state)
 
         # Keep looping while any timerange-based endpoint still hasn't caught up to start_timestamp.
