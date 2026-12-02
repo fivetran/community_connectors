@@ -88,7 +88,9 @@ SETUP_TEST_TIMEOUT_SECONDS = 15
 
 # The tables to sync: one entry per table, written as "dataset.table" or "project.dataset.table".
 # Every table needs a primary key, declared in BigQuery or set with "primary_keys". All options are
-# described in the README, in the Table specifications section. For example, two public tables that
+# described in the README, in the Table specifications section. A table partitioned by ingestion
+# time can use _PARTITIONTIME or _PARTITIONDATE in its key, for example
+# ["client_id", "_PARTITIONTIME"]. For example, two public tables that
 # read only the newest partitions:
 # TABLE_SPECS = {
 #     "bigquery-public-data.wikipedia.pageviews_2026": {

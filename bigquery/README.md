@@ -324,6 +324,23 @@ A table with neither cannot be synced. Without a key the destination cannot upda
 
 - A listed table without a key stops the sync, when the schema is read or the sync starts, with an error that names it.
 - Key columns must exist and cannot be arrays, records, JSON, geography, interval or range columns. A column cannot be listed twice. Key columns are always read, even if they are listed in `exclude`.
+
+#### Partition time as part of the key (ingestion-time tables)
+
+A table partitioned by ingestion time has no partition column. Its partition time is the pseudo-column `_PARTITIONTIME` (or `_PARTITIONDATE`), which is not part of the table schema. It can be part of the primary key, which is needed when the same row is stored again in every daily partition, as in a daily snapshot table, and each day must be kept:
+
+```python
+"my-project.emarsys.client_snapshots": {
+    "primary_keys": ["client_id", "_PARTITIONTIME"],
+},
+```
+
+- The connector detects the ingestion-time partitioning on its own, and no partition column is set. `_PARTITIONTIME` and `_PARTITIONDATE` can also be used in `filter`.
+- The value arrives in the destination in a column named `_partition_time` (`_PARTITIONTIME`, type UTC datetime, the start of the partition) or `_partition_date` (`_PARTITIONDATE`, type date). The table cannot have a column with that name. The key in the destination schema uses these names.
+- The pseudo-column cannot be read from BigQuery, so the connector reads each partition on its own and adds its value to every row. A table with a pseudo-column in the key is therefore read with one read session per partition. This costs the same bytes, with more sessions.
+- The names are case-insensitive. They fail the check when the table is not partitioned by ingestion time. `_PARTITIONDATE` fails for hourly partitions, where it cannot tell the hours apart.
+- Rows in the streaming buffer have no partition time yet. They are left out, with a dashboard warning, until BigQuery puts them in a partition, and then the partition is read.
+- The partitions must be listable (`bigquery.jobs.create`). Without it the sync fails, because the table cannot be read in one pass.
 - The key values must be unique and not NULL. The connector does not check this. A duplicate key overwrites an earlier row with the same key, and a NULL key fails the sync.
 
 ### Table specifications
@@ -348,7 +365,7 @@ TABLE_SPECS = {
 
 | Key | Description |
 |---|---|
-| `primary_keys` | Primary key columns, required unless the table declares a key in BigQuery. Overrides a declared key. |
+| `primary_keys` | Primary key columns, required unless the table declares a key in BigQuery. Overrides a declared key. For an ingestion-time partitioned table it can include `_PARTITIONTIME` or `_PARTITIONDATE`, see [Primary keys](#primary-keys). |
 | `strategy` | `FULL` or `INCREMENTAL`. |
 | `cursor_column` | Cursor column for tables that are not column-partitioned. |
 | `cursor_margin_seconds` | How far before the last cursor value a cursor-based read starts. Overrides `CURSOR_MARGIN_SECONDS` (default 3600) for this table. |

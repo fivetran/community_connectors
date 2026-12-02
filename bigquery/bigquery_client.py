@@ -83,6 +83,14 @@ __READABLE_TABLE_TYPE = "TABLE"
 __INGESTION_TIME_COLUMN = "_PARTITIONTIME"
 __INGESTION_PSEUDO_TYPES = {"_PARTITIONTIME": "TIMESTAMP", "_PARTITIONDATE": "DATE"}
 
+# A pseudo-column can be a primary key. It is not a column of the table, so it cannot be read. Its
+# value is the start of the partition that a row is read from, which is sent in a column with the
+# name and the Fivetran type below. Each partition is therefore read on its own.
+__PARTITION_KEY_COLUMNS = {
+    "_PARTITIONTIME": ("_partition_time", "UTC_DATETIME"),
+    "_PARTITIONDATE": ("_partition_date", "NAIVE_DATE"),
+}
+
 # Special partition ids returned by INFORMATION_SCHEMA.PARTITIONS
 __PARTITION_NULL = "__NULL__"
 __PARTITION_UNPARTITIONED = "__UNPARTITIONED__"
@@ -272,6 +280,8 @@ class TablePlan:
             means rows are being streamed into it
         cursor_margin_seconds: how far before the last cursor value a cursor-based read starts
         options: the options of the table's TABLE_SPECS entry, shown in the logs
+        partition_keys: dict mapping each pseudo-column (_PARTITIONTIME, _PARTITIONDATE) that is
+            part of the primary key to the destination column that holds its value
     """
 
     stream: str
@@ -301,6 +311,7 @@ class TablePlan:
     streaming_buffer: bool = False
     cursor_margin_seconds: float = CURSOR_MARGIN_SECONDS
     options: dict = None
+    partition_keys: dict = None
 
 
 @dataclass
@@ -311,11 +322,14 @@ class Batch:
         restriction: row restriction parts for this batch, joined with AND
         last_key: highest partition key in the batch (an int), or None for the NULL partition
         label: text used in logs
+        constants: values that are added to every row of the batch, by destination column, for the
+            primary key columns that come from the partition (see __PARTITION_KEY_COLUMNS)
     """
 
     restriction: list
     last_key: int
     label: str
+    constants: dict = None
 
 
 def _note_skipped(reason, detail):
@@ -823,38 +837,78 @@ def _is_unsupported_key_type(field):
     return _normalize_type(field.field_type) in __UNSUPPORTED_KEY_TYPES
 
 
-def _resolve_primary_keys(name, spec, table, column_names):
+def _pseudo_name(column):
+    """
+    Recognise the name of a partition pseudo-column, which BigQuery does not read case-sensitively.
+    Args:
+        column: a column name from TABLE_SPECS
+    Returns:
+        _PARTITIONTIME or _PARTITIONDATE, or None for any other name.
+    """
+    upper = str(column).upper()
+    return upper if upper in __PARTITION_KEY_COLUMNS else None
+
+
+def _check_partition_keys(name, keys, partition_column, granularity):
+    """
+    Check the pseudo-columns in a primary key: they exist only for an ingestion-time partitioned
+    table, and _PARTITIONDATE cannot tell the hours of a day apart.
+    Args:
+        name: table name
+        keys: the primary key columns, with pseudo-columns in upper case
+        partition_column: the table's partition column, or an empty string
+        granularity: DAY, HOUR, MONTH or YEAR for a time-partitioned table
+    Raises:
+        ValueError: that says why the key cannot be used.
+    """
+    used = [key for key in keys if key in __PARTITION_KEY_COLUMNS]
+    if used and partition_column != __INGESTION_TIME_COLUMN:
+        raise ValueError(
+            f"{name}: primary_keys names {', '.join(used)}, which exists only for a table "
+            "partitioned by ingestion time. This table is not partitioned that way."
+        )
+    if "_PARTITIONDATE" in used and granularity == "HOUR":
+        raise ValueError(
+            f"{name}: _PARTITIONDATE cannot be a primary key of a table with hourly partitions, "
+            "because every hour of a day has the same date. Use _PARTITIONTIME."
+        )
+
+
+def _resolve_primary_keys(name, spec, table, column_names, partitioning=("", "")):
     """
     Decide the primary key of a table. Keys set in TABLE_SPECS win, then the key declared in
     BigQuery. Keys are never guessed from column names or data. A table without a key is not
-    synced, see _require_primary_keys.
+    synced, see _require_primary_keys. The pseudo-columns _PARTITIONTIME and _PARTITIONDATE of an
+    ingestion-time partitioned table can be part of a key set in TABLE_SPECS.
     Args:
         name: table name
         spec: the table's entry in TABLE_SPECS, or an empty dict
         table: bigquery.Table
         column_names: set of the table's column names
+        partitioning: tuple of (partition column, granularity) from _detect_partitioning
     Returns:
-        List of primary key columns, possibly empty.
+        List of primary key columns, possibly empty. Pseudo-columns are in upper case.
     """
     configured = spec.get("primary_keys")
     if configured:
         if isinstance(configured, str) or not isinstance(configured, (list, tuple)):
             raise ValueError(f"{name}: primary_keys must be a list of column names.")
-        keys = list(configured)
+        keys = [_pseudo_name(key) or key for key in configured]
         if len(set(keys)) != len(keys):
             raise ValueError(f"{name}: primary_keys lists the same column more than once.")
-        unknown = [key for key in keys if key not in column_names]
+        unknown = [k for k in keys if k not in column_names and k not in __PARTITION_KEY_COLUMNS]
         if unknown:
             raise ValueError(
                 f"{name}: primary_keys in TABLE_SPECS name columns that do not exist: "
                 f"{', '.join(unknown)}"
             )
+        _check_partition_keys(name, keys, *partitioning)
     else:
         constraints = getattr(table, "table_constraints", None)
         declared = getattr(getattr(constraints, "primary_key", None), "columns", None)
         keys = list(declared) if declared else []
     fields = {field.name: field for field in table.schema}
-    unsupported = [key for key in keys if _is_unsupported_key_type(fields[key])]
+    unsupported = [k for k in keys if k in fields and _is_unsupported_key_type(fields[k])]
     if unsupported:
         raise ValueError(
             f"{name}: primary key column(s) {', '.join(unsupported)} have a type that cannot be "
@@ -1133,6 +1187,33 @@ def _schema_signature(table, types):
     return {field.name: _field_signature(field) for field in table.schema if field.name in types}
 
 
+def _partition_key_columns(name, keys, all_columns):
+    """
+    Choose the destination column for each pseudo-column in the primary key.
+    Args:
+        name: table name
+        keys: primary key columns, with pseudo-columns in upper case
+        all_columns: list of (column_name, bigquery_type) tuples of the table
+    Returns:
+        Dict mapping each pseudo-column in the key to its destination column name.
+    Raises:
+        ValueError: when the table already has a column with that name.
+    """
+    existing = {column.lower() for column, _ in all_columns}
+    chosen = {}
+    for key in keys:
+        if key in __PARTITION_KEY_COLUMNS:
+            destination = __PARTITION_KEY_COLUMNS[key][0]
+            if destination in existing:
+                raise ValueError(
+                    f"{name}: the table has a column named {destination}, which is the name that "
+                    f"holds {key} in the destination. Rename the column or leave {key} out of "
+                    "the key."
+                )
+            chosen[key] = destination
+    return chosen
+
+
 def _build_plan(ref, table):
     """
     Build the sync plan for one table from its BigQuery metadata and its TABLE_SPECS entry.
@@ -1149,12 +1230,17 @@ def _build_plan(ref, table):
         _note_skipped("Tables without columns were not synced", name)
         return None
 
-    primary_keys = _resolve_primary_keys(name, spec, table, {c for c, _ in all_columns})
     partition_column, partition_kind, granularity, range_interval = _detect_partitioning(
         name, table
     )
+    keys = _resolve_primary_keys(
+        name, spec, table, {c for c, _ in all_columns}, (partition_column, granularity)
+    )
+    partition_keys = _partition_key_columns(name, keys, all_columns)
+    primary_keys = [partition_keys.get(key, key) for key in keys]
     strategy, cursor_column = _choose_strategy(name, spec, partition_column, all_columns)
-    required = primary_keys + ([cursor_column] if cursor_column else [])
+    required = [key for key in keys if key not in partition_keys]
+    required += [cursor_column] if cursor_column else []
     selected = _select_columns(spec, all_columns, required)
     types = dict(selected)
 
@@ -1170,7 +1256,10 @@ def _build_plan(ref, table):
         key=ref.key,
         columns=[c for c, _ in selected],
         column_types=_with_pseudo_columns(types, partition_column),
-        explicit_columns=_fivetran_column_types(name, table, spec, types),
+        explicit_columns={
+            **_fivetran_column_types(name, table, spec, types),
+            **{dest: __PARTITION_KEY_COLUMNS[key][1] for key, dest in partition_keys.items()},
+        },
         json_columns={c for c, t in types.items() if t == "JSON"},
         primary_keys=primary_keys,
         strategy=strategy,
@@ -1187,7 +1276,7 @@ def _build_plan(ref, table):
         fingerprint=_fingerprint(
             spec,
             {
-                "primary_keys": primary_keys,
+                "primary_keys": keys,
                 "partition_column": partition_column,
                 "partition_kind": partition_kind,
                 "granularity": granularity,
@@ -1203,6 +1292,7 @@ def _build_plan(ref, table):
         streaming_buffer=getattr(table, "streaming_buffer", None) is not None,
         cursor_margin_seconds=cursor_margin_seconds,
         options={name_: value for name_, value in spec.items() if name_ != "skip"},
+        partition_keys=partition_keys,
     )
 
 
@@ -1888,6 +1978,26 @@ def _select_partitions(partitions, watermark, start_point, seen, lookback, compl
     ]
 
 
+def _partition_constants(plan, lower):
+    """
+    Find the values of the primary key columns that come from the partition being read.
+    Args:
+        plan: TablePlan
+        lower: start of the partition, as returned by _partition_bounds
+    Returns:
+        Dict mapping destination columns to values, or None when no key comes from the partition.
+    """
+    if not plan.partition_keys:
+        return None
+    constants = {}
+    for key, destination in plan.partition_keys.items():
+        if key == "_PARTITIONTIME":
+            constants[destination] = lower.replace(tzinfo=timezone.utc)
+        else:
+            constants[destination] = lower.date()
+    return constants
+
+
 def _make_batches(plan, partitions, selected):
     """
     Group the selected partitions into batches. A batch only spans partitions that are next to each
@@ -1924,12 +2034,13 @@ def _make_batches(plan, partitions, selected):
                 restriction=restriction,
                 last_key=group[-1]["key"],
                 label=f"partitions {ids[0]}..{ids[-1]} ({len(ids)})",
+                constants=_partition_constants(plan, lower),
             )
         )
 
     for partition in selected:
         contiguous = group and position[partition["key"]] == position[group[-1]["key"]] + 1
-        if group and (not contiguous or group_rows >= BATCH_TARGET_ROWS):
+        if group and (not contiguous or group_rows >= BATCH_TARGET_ROWS or plan.partition_keys):
             flush()
             group, group_rows = [], 0
         group.append(partition)
@@ -2090,7 +2201,7 @@ def _parse_json_columns(plan, rows):
                 row[column] = json.loads(row[column])
 
 
-def _page_rows(plan, batch):
+def _page_rows(plan, batch, constants=None):
     """
     Turn an Arrow page into the rows to upsert. Cells that are NULL are left out: for an upsert,
     Fivetran sets every column that is missing from the data to NULL, so the result in the
@@ -2099,6 +2210,7 @@ def _page_rows(plan, batch):
     Args:
         plan: TablePlan
         batch: pyarrow RecordBatch with the columns of the plan
+        constants: values added to every row, by column, or None
     Returns:
         A tuple of (list of row dicts, highest cursor value in the page or None, number of rows
         with a NULL cursor value).
@@ -2115,11 +2227,15 @@ def _page_rows(plan, batch):
         for values in zip(*columns)
     ]
     _parse_json_columns(plan, rows)
+    if constants:
+        added = {column: _to_json_safe(value) for column, value in constants.items()}
+        for row in rows:
+            row.update(added)
     highest, null_cursor_rows = _highest_cursor(plan, columns)
     return rows, highest, null_cursor_rows
 
 
-def _read_stream(ctx, plan, state, session, stream_name, progress):
+def _read_stream(ctx, plan, state, session, stream_name, progress, constants=None):
     """
     Read one Storage Read API stream and upsert every row.
     Args:
@@ -2129,6 +2245,7 @@ def _read_stream(ctx, plan, state, session, stream_name, progress):
         session: the ReadSession the stream belongs to
         stream_name: name of the stream to read
         progress: TableProgress of the table, which counts the rows and logs the progress
+        constants: values added to every row, by column, or None
     Returns:
         A tuple of (rows_upserted, highest_cursor_value_seen).
     """
@@ -2137,7 +2254,7 @@ def _read_stream(ctx, plan, state, session, stream_name, progress):
     highest = None
     for page in reader.rows(session).pages:
         arrow_page = page.to_arrow()
-        rows, page_highest, null_cursor_rows = _page_rows(plan, arrow_page)
+        rows, page_highest, null_cursor_rows = _page_rows(plan, arrow_page, constants)
         if page_highest is not None and (highest is None or page_highest > highest):
             highest = page_highest
         if null_cursor_rows:
@@ -2190,7 +2307,7 @@ def _create_read_session(ctx, plan, restriction):
     )
 
 
-def _read_batch(ctx, plan, state, restriction, label, progress):
+def _read_batch(ctx, plan, state, restriction, label, progress, constants=None):
     """
     Read all rows that match the restriction using parallel Storage Read API streams.
     Args:
@@ -2200,6 +2317,7 @@ def _read_batch(ctx, plan, state, restriction, label, progress):
         restriction: list of row restriction parts, joined with AND
         label: text used in logs
         progress: TableProgress of the table
+        constants: values added to every row, by column, or None
     Returns:
         A tuple of (rows_upserted, highest_cursor_value_seen).
     """
@@ -2214,7 +2332,9 @@ def _read_batch(ctx, plan, state, restriction, label, progress):
 
     with ThreadPoolExecutor(max_workers=len(session.streams)) as executor:
         futures = [
-            executor.submit(_read_stream, ctx, plan, state, session, stream.name, progress)
+            executor.submit(
+                _read_stream, ctx, plan, state, session, stream.name, progress, constants
+            )
             for stream in session.streams
         ]
         results = [future.result() for future in futures]
@@ -2285,6 +2405,12 @@ def _read_without_partition_listing(ctx, plan, state, previous, sync_start, erro
         error: the error raised when listing the partitions
         progress: TableProgress of the table
     """
+    if plan.partition_keys:
+        raise RuntimeError(
+            f"{plan.key}: the partitions could not be listed ({error}), and the primary key "
+            "includes a partition pseudo-column, so the table can only be read by partition. "
+            "Grant bigquery.jobs.create."
+        )
     log.warning(
         f"{plan.key}: could not list partitions ({error}); reading the whole table. "
         "Grant bigquery.jobs.create to enable partition-aware syncs."
@@ -2424,6 +2550,26 @@ def _explain_selection(selected, watermark, start_point, seen):
     return f"new={len(selected) - len(older)} modified={modified} lookback={len(older) - modified}"
 
 
+def _skip_unpartitioned_rows(plan, null_partition):
+    """
+    Leave out the rows that have no partition time yet. They cannot be given the primary key value
+    that comes from their partition. BigQuery assigns a partition to them soon, and the partition
+    is then read.
+    Args:
+        plan: TablePlan with a primary key that comes from the partition
+        null_partition: the NULL partition, or None
+    Returns:
+        None, always, so that no batch reads the NULL partition.
+    """
+    if null_partition is not None and null_partition["rows"] > 0:
+        _note_skipped(
+            "Rows in the streaming buffer have no _PARTITIONTIME yet, so they are not synced "
+            "until BigQuery puts them in a partition",
+            plan.key,
+        )
+    return None
+
+
 def _plan_partition_batches(
     plan, partitions, watermark, start_point, seen, completed, lookback, streaming=False
 ):
@@ -2450,6 +2596,8 @@ def _plan_partition_batches(
     dated = [p for p in partitions if p["key"] is not None]
     ordered = [p for p in dated if _partition_passes(plan, p, tests)] if tests else dated
     null_partition = None if tests else next((p for p in partitions if p["key"] is None), None)
+    if plan.partition_keys:
+        null_partition, streaming = _skip_unpartitioned_rows(plan, null_partition), False
     selected = _select_partitions(ordered, watermark, start_point, seen, lookback, completed)
     batches = _make_batches(plan, ordered, selected)
     expected_rows = sum(p["rows"] for p in selected)
@@ -2609,7 +2757,9 @@ def _read_batches(ctx, plan, state, progress, batches, watermark, carry):
         The watermark after the last batch.
     """
     for number, batch in enumerate(batches, start=1):
-        rows, _ = _read_batch(ctx, plan, state, batch.restriction, batch.label, progress)
+        rows, _ = _read_batch(
+            ctx, plan, state, batch.restriction, batch.label, progress, batch.constants
+        )
         if batch.last_key is not None and (watermark is None or batch.last_key > watermark):
             watermark = batch.last_key
         # The high-water mark only moves when the whole table has finished, so an interrupted
