@@ -164,6 +164,180 @@ def update(configuration: dict, state: dict):
         raise RuntimeError(detailed_message)
 
 
+def _compute_config_endpoint_start_times(
+    config_endpoints,
+    state,
+    endpoints_previously_synced,
+    initial_sync_ts,
+    start_timestamp,
+    configuration,
+):
+    """
+    Compute each config endpoint's "lastModified" starting point for this pass. An
+    endpoint with no cursor yet that also wasn't synced via the old synced_endpoints
+    mechanism starts from initial_sync_ts; otherwise it resumes from its existing
+    endpoint_ts cursor.
+    :return: dict of {endpoint: lastmodified_ts}
+    """
+    config_endpoint_lastmodified = {}
+    for endpoint, _table_name in config_endpoints:
+        not_in_cursor = endpoint not in state.get("endpoint_ts", {})
+        not_previously_synced = endpoint not in endpoints_previously_synced
+        if not_in_cursor and not_previously_synced:
+            config_endpoint_lastmodified[endpoint] = initial_sync_ts
+            log.info(
+                f"endpoint {endpoint} not synced previously, syncing back to {initial_sync_ts}"
+            )
+        else:
+            ep_from_ts, _ = get_endpoint_timerange(
+                endpoint, state, configuration, initial_sync_ts, start_timestamp
+            )
+            config_endpoint_lastmodified[endpoint] = ep_from_ts
+    return config_endpoint_lastmodified
+
+
+def _compute_active_timerange_endpoints(
+    timerange_endpoints, state, configuration, initial_sync_ts, start_timestamp
+):
+    """
+    Build the list of timerange endpoints that still need to sync this pass, each with
+    its own (ep_from_ts, ep_to_ts) window - one already caught up to start_timestamp is
+    skipped entirely, once, here.
+    :return: list of (endpoint, table_name, process_fn, param_style, ep_from_ts, ep_to_ts)
+    """
+    active_timerange_endpoints = []
+    for endpoint, table_name, process_fn, param_style in timerange_endpoints:
+        ep_from_ts, ep_to_ts = get_endpoint_timerange(
+            endpoint, state, configuration, initial_sync_ts, start_timestamp
+        )
+        if ep_from_ts >= start_timestamp:
+            continue  # this endpoint has already caught up, skip it this pass
+        log.info(f"***** {endpoint} timerange is from {ep_from_ts} to {ep_to_ts} ***** ")
+        active_timerange_endpoints.append(
+            (endpoint, table_name, process_fn, param_style, ep_from_ts, ep_to_ts)
+        )
+    return active_timerange_endpoints
+
+
+def _sync_restaurant(
+    r,
+    index,
+    restaurant_count,
+    first_pass,
+    config_endpoints,
+    config_endpoint_lastmodified,
+    active_timerange_endpoints,
+    target_dates,
+    base_url,
+    headers,
+    configuration,
+    state,
+):
+    """
+    Sync a single restaurant: upsert/delete its own row, then every endpoint that
+    applies to it this pass - config/labor/prep-station/item_fulfillment on the first
+    pass only, timerange endpoints every pass - checkpointing periodically.
+    """
+    id = r["restaurantGuid"]
+    # rename some fields in response
+    rename_fields = [("restaurantGuid", "id"), ("restaurantName", "name")]
+    for old_name, new_name in rename_fields:
+        r[new_name] = r.pop(old_name)
+    log.info(f"***** starting restaurant {id}, {index + 1} of {restaurant_count} ***** ")
+    # Upsert the restaurant row itself before processing any of its child endpoints below.
+    op.upsert(table="restaurant", data=r)
+
+    if r.get("deleted") and "id" in r:
+        op.delete(table="restaurant", keys={"id": r["id"]})
+
+    # config endpoints
+    # only process these on the first pass since they don't have an end timestamp
+    if first_pass:
+        for endpoint, table_name in config_endpoints:
+            config_params = {"lastModified": config_endpoint_lastmodified[endpoint]}
+            process_config(
+                base_url,
+                headers,
+                endpoint,
+                table_name,
+                id,
+                config_params,
+                configuration,
+                state,
+            )
+
+        # no timerange_params, only sync during first pass
+        for endpoint, table_name in [
+            ("/labor/v1/jobs", "job"),
+            ("/labor/v1/employees", "employee"),
+        ]:
+            process_labor(base_url, headers, endpoint, table_name, id, {}, configuration, state)
+
+        process_prep_stations(base_url, headers, id, configuration, state)
+
+        # item_fulfillment: same target_dates (computed above) for every restaurant
+        for business_date in target_dates:
+            process_item_fulfillments(base_url, headers, id, business_date, configuration, state)
+
+    # cash management, orders, and labor endpoints: each syncs on its own cursor,
+    # same window (computed above) for every restaurant in this pass
+    for (
+        endpoint,
+        table_name,
+        process_fn,
+        param_style,
+        ep_from_ts,
+        ep_to_ts,
+    ) in active_timerange_endpoints:
+        if param_style == "range":
+            ep_params = {"startDate": ep_from_ts, "endDate": ep_to_ts}
+        else:
+            ep_params = {"modifiedStartDate": ep_from_ts, "modifiedEndDate": ep_to_ts}
+        process_fn(base_url, headers, endpoint, table_name, id, ep_params, configuration, state)
+
+    if (index + 1) % RESTAURANTS_PER_CHECKPOINT == 0:
+        # Checkpoint periodically within the pass so buffered upserts are flushed
+        # before they accumulate past the connector's memory limit - see
+        # RESTAURANTS_PER_CHECKPOINT above. Safe to checkpoint here even though
+        # this pass's cursors (endpoint_ts, item_fulfillment_last_synced_date)
+        # haven't advanced yet (that happens once below, after the full loop): a
+        # crash after this point just redoes this pass's same window on the next
+        # run, which is idempotent (upserts), not partial or missing data.
+        op.checkpoint(state)
+
+
+def _advance_pass_cursors(
+    first_pass,
+    config_endpoints,
+    active_timerange_endpoints,
+    target_dates,
+    state,
+    start_timestamp,
+):
+    """
+    Advance every endpoint's cursor once per pass, after all restaurants in this pass
+    are done - not per restaurant, for the same reason the computation of these
+    windows happens once per pass rather than once per restaurant.
+    """
+    if first_pass:
+        for endpoint, _table_name in config_endpoints:
+            set_endpoint_timerange(endpoint, state, start_timestamp)
+    for (
+        endpoint,
+        _table_name,
+        _process_fn,
+        _param_style,
+        _ep_from_ts,
+        ep_to_ts,
+    ) in active_timerange_endpoints:
+        set_endpoint_timerange(endpoint, state, ep_to_ts)
+
+    # Advance item_fulfillment's date cursor once per pass too, to the last date in
+    # this pass's target_dates - same reasoning as the cursors just above.
+    if target_dates:
+        state["item_fulfillment_last_synced_date"] = target_dates[-1]
+
+
 def sync_items(
     base_url,
     headers,
@@ -248,34 +422,21 @@ def sync_items(
         # restaurant getting the same window in a given pass.
         config_endpoint_lastmodified = {}
         if first_pass:
-            for endpoint, _table_name in config_endpoints:
-                not_in_cursor = endpoint not in state.get("endpoint_ts", {})
-                not_previously_synced = endpoint not in endpoints_previously_synced
-                if not_in_cursor and not_previously_synced:
-                    config_endpoint_lastmodified[endpoint] = initial_sync_ts
-                    log.info(
-                        f"endpoint {endpoint} not synced previously, syncing back to {initial_sync_ts}"
-                    )
-                else:
-                    ep_from_ts, _ = get_endpoint_timerange(
-                        endpoint, state, configuration, initial_sync_ts, start_timestamp
-                    )
-                    config_endpoint_lastmodified[endpoint] = ep_from_ts
+            config_endpoint_lastmodified = _compute_config_endpoint_start_times(
+                config_endpoints,
+                state,
+                endpoints_previously_synced,
+                initial_sync_ts,
+                start_timestamp,
+                configuration,
+            )
 
         # active_timerange_endpoints holds (endpoint, table_name, process_fn, param_style,
         # ep_from_ts, ep_to_ts) only for endpoints that still need to sync this pass -
         # one already caught up to start_timestamp is skipped entirely, once, here.
-        active_timerange_endpoints = []
-        for endpoint, table_name, process_fn, param_style in timerange_endpoints:
-            ep_from_ts, ep_to_ts = get_endpoint_timerange(
-                endpoint, state, configuration, initial_sync_ts, start_timestamp
-            )
-            if ep_from_ts >= start_timestamp:
-                continue  # this endpoint has already caught up, skip it this pass
-            log.info(f"***** {endpoint} timerange is from {ep_from_ts} to {ep_to_ts} ***** ")
-            active_timerange_endpoints.append(
-                (endpoint, table_name, process_fn, param_style, ep_from_ts, ep_to_ts)
-            )
+        active_timerange_endpoints = _compute_active_timerange_endpoints(
+            timerange_endpoints, state, configuration, initial_sync_ts, start_timestamp
+        )
 
         # item_fulfillment advances one business day at a time via its own state cursor
         # (see get_target_business_dates()) rather than the timestamp-range cursors above,
@@ -289,108 +450,34 @@ def sync_items(
                     "item_fulfillment: already caught up through yesterday, nothing new to sync"
                 )
 
-        # Iterate over each user in the 'items' list and perform an upsert operation.
-        # The 'upsert' operation inserts the data into the destination.
+        # Sync every restaurant in this page against everything that applies to it
+        # this pass - see _sync_restaurant().
         restaurant_count = len(response_page)
         for index, r in enumerate(response_page):
-            id = r["restaurantGuid"]
-            # rename some fields in response
-            rename_fields = [("restaurantGuid", "id"), ("restaurantName", "name")]
-            for old_name, new_name in rename_fields:
-                r[new_name] = r.pop(old_name)
-            log.info(f"***** starting restaurant {id}, {index + 1} of {restaurant_count} ***** ")
-            # Upsert the restaurant row itself before processing any of its child endpoints below.
-            op.upsert(table="restaurant", data=r)
+            _sync_restaurant(
+                r,
+                index,
+                restaurant_count,
+                first_pass,
+                config_endpoints,
+                config_endpoint_lastmodified,
+                active_timerange_endpoints,
+                target_dates,
+                base_url,
+                headers,
+                configuration,
+                state,
+            )
 
-            if r.get("deleted") and "id" in r:
-                op.delete(table="restaurant", keys={"id": r["id"]})
+        _advance_pass_cursors(
+            first_pass,
+            config_endpoints,
+            active_timerange_endpoints,
+            target_dates,
+            state,
+            start_timestamp,
+        )
 
-            # config endpoints
-            # only process these on the first pass since they don't have an end timestamp
-            if first_pass:
-                for endpoint, table_name in config_endpoints:
-                    config_params = {"lastModified": config_endpoint_lastmodified[endpoint]}
-                    process_config(
-                        base_url,
-                        headers,
-                        endpoint,
-                        table_name,
-                        id,
-                        config_params,
-                        configuration,
-                        state,
-                    )
-
-                # no timerange_params, only sync during first pass
-                for endpoint, table_name in [
-                    ("/labor/v1/jobs", "job"),
-                    ("/labor/v1/employees", "employee"),
-                ]:
-                    process_labor(
-                        base_url, headers, endpoint, table_name, id, {}, configuration, state
-                    )
-
-                process_prep_stations(base_url, headers, id, configuration, state)
-
-                # item_fulfillment: same target_dates (computed above) for every restaurant
-                for business_date in target_dates:
-                    process_item_fulfillments(
-                        base_url, headers, id, business_date, configuration, state
-                    )
-
-            # cash management, orders, and labor endpoints: each syncs on its own cursor,
-            # same window (computed above) for every restaurant in this pass
-            for (
-                endpoint,
-                table_name,
-                process_fn,
-                param_style,
-                ep_from_ts,
-                ep_to_ts,
-            ) in active_timerange_endpoints:
-                if param_style == "range":
-                    ep_params = {"startDate": ep_from_ts, "endDate": ep_to_ts}
-                else:
-                    ep_params = {"modifiedStartDate": ep_from_ts, "modifiedEndDate": ep_to_ts}
-                process_fn(
-                    base_url, headers, endpoint, table_name, id, ep_params, configuration, state
-                )
-
-            if (index + 1) % RESTAURANTS_PER_CHECKPOINT == 0:
-                # Checkpoint periodically within the pass so buffered upserts are flushed
-                # before they accumulate past the connector's memory limit - see
-                # RESTAURANTS_PER_CHECKPOINT above. Safe to checkpoint here even though
-                # this pass's cursors (endpoint_ts, item_fulfillment_last_synced_date)
-                # haven't advanced yet (that happens once below, after the full loop): a
-                # crash after this point just redoes this pass's same window on the next
-                # run, which is idempotent (upserts), not partial or missing data.
-                op.checkpoint(state)
-
-        # Advance every endpoint's cursor once per pass, after all restaurants in this
-        # pass are done - not per restaurant, for the same reason the computation above
-        # happens once per pass rather than once per restaurant.
-        if first_pass:
-            for endpoint, _table_name in config_endpoints:
-                set_endpoint_timerange(endpoint, state, start_timestamp)
-        for (
-            endpoint,
-            _table_name,
-            _process_fn,
-            _param_style,
-            _ep_from_ts,
-            ep_to_ts,
-        ) in active_timerange_endpoints:
-            set_endpoint_timerange(endpoint, state, ep_to_ts)
-
-        # Advance item_fulfillment's date cursor once per pass too, to the last date in
-        # this pass's target_dates - same reasoning as the cursors just above.
-        if target_dates:
-            state["item_fulfillment_last_synced_date"] = target_dates[-1]
-
-        # Save the progress by checkpointing the state. This is important for ensuring that
-        # the sync process can resume from the correct position in case of interruptions.
-        # checkpointing every 30 days for convenience,
-        # since we can only ask for 30 days of shifts and time entries at a time
         first_pass = False
 
         # Every endpoint has now been through get_endpoint_timerange/set_endpoint_timerange

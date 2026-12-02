@@ -172,6 +172,82 @@ def push_token_to_fivetran(configuration, state):
     return True
 
 
+def _handle_401(
+    response,
+    retry_count_401,
+    max_retries_401,
+    endpoint_path,
+    configuration,
+    base_url,
+    state,
+    headers,
+):
+    """
+    Handle a 401 Unauthorized: force a real token refresh (or just wait) and retry,
+    up to max_retries_401 - after that, raise so a persistent auth failure fails the
+    sync loudly instead of being silently retried forever.
+    :return: the incremented retry count
+    """
+    if retry_count_401 >= max_retries_401:  # Fail after max retries
+        log.error(f"401 Unauthorized - Max retries reached for {endpoint_path}")
+        response.raise_for_status()
+
+    retry_count_401 += 1
+    if configuration is not None and base_url is not None:
+        log.warning(
+            f"401 Unauthorized - refreshing token and retrying {retry_count_401}/{max_retries_401}"
+        )
+        fresh_token = refresh_session_token(
+            base_url, configuration, state if state is not None else {}
+        )
+        headers["Authorization"] = f"Bearer {fresh_token}"
+    else:
+        log.warning(f"401 Unauthorized - Retrying {retry_count_401}/{max_retries_401}")
+        time.sleep(2)
+    return retry_count_401
+
+
+def _rate_limit_wait_time(response):
+    """
+    Compute how long to wait before retrying a 429, from Retry-After or
+    X-Toast-RateLimit-Reset, falling back to a flat 5s if the reset header is
+    malformed.
+    :return: wait time in seconds, or None if neither header is present
+    """
+    retry_after = response.headers.get("Retry-After")
+    rate_limit_reset = response.headers.get("X-Toast-RateLimit-Reset")
+
+    if retry_after:
+        return int(retry_after)
+    if rate_limit_reset:
+        try:
+            reset_time = int(rate_limit_reset)
+            return max(0, reset_time - int(time.time()))
+        except ValueError:
+            log.warning(f"Invalid X-Toast-RateLimit-Reset value: {rate_limit_reset}")
+            return 5  # Fallback wait time
+    return None
+
+
+def _handle_5xx(response, retry_count_5xx, max_retries_5xx, endpoint_path):
+    """
+    Handle a transient 5xx server error with exponential backoff (10s, 20s, 40s,
+    80s), or raise once max_retries_5xx is exhausted.
+    :return: the incremented retry count
+    """
+    if retry_count_5xx >= max_retries_5xx:
+        log.error(f"{response.status_code} Server Error - Max retries reached for {endpoint_path}")
+        response.raise_for_status()
+    wait_time = 10 * (2**retry_count_5xx)
+    retry_count_5xx += 1
+    log.warning(
+        f"{response.status_code} Server Error, retrying "
+        f"{retry_count_5xx}/{max_retries_5xx} in {wait_time}s: {endpoint_path}"
+    )
+    time.sleep(wait_time)
+    return retry_count_5xx
+
+
 def get_api_response(
     endpoint_path, headers, configuration=None, base_url=None, state=None, **kwargs
 ):
@@ -212,23 +288,16 @@ def get_api_response(
 
         # Handle 401 Unauthorized (retry up to max retries)
         if response.status_code == 401:
-            if retry_count_401 >= max_retries_401:  # Fail after max retries
-                log.error(f"401 Unauthorized - Max retries reached for {endpoint_path}")
-                response.raise_for_status()
-
-            retry_count_401 += 1
-
-            if configuration is not None and base_url is not None:
-                log.warning(
-                    f"401 Unauthorized - refreshing token and retrying {retry_count_401}/{max_retries_401}"
-                )
-                fresh_token = refresh_session_token(
-                    base_url, configuration, state if state is not None else {}
-                )
-                headers["Authorization"] = f"Bearer {fresh_token}"
-            else:
-                log.warning(f"401 Unauthorized - Retrying {retry_count_401}/{max_retries_401}")
-                time.sleep(2)
+            retry_count_401 = _handle_401(
+                response,
+                retry_count_401,
+                max_retries_401,
+                endpoint_path,
+                configuration,
+                base_url,
+                state,
+                headers,
+            )
             continue
 
         # Handle 403 Forbidden (Skip the endpoint)
@@ -238,20 +307,7 @@ def get_api_response(
 
         # Handle 429 Too Many Requests
         if response.status_code == 429:
-            retry_after = response.headers.get("Retry-After")
-            rate_limit_reset = response.headers.get("X-Toast-RateLimit-Reset")
-
-            wait_time = None
-            if retry_after:
-                wait_time = int(retry_after)
-            elif rate_limit_reset:
-                try:
-                    reset_time = int(rate_limit_reset)
-                    wait_time = max(0, reset_time - int(time.time()))
-                except ValueError:
-                    log.warning(f"Invalid X-Toast-RateLimit-Reset value: {rate_limit_reset}")
-                    wait_time = 5  # Fallback wait time
-
+            wait_time = _rate_limit_wait_time(response)
             if wait_time:
                 log.info(f"Rate limit exceeded. Retrying in {wait_time} seconds...")
                 time.sleep(wait_time)
@@ -278,18 +334,9 @@ def get_api_response(
         # retry with exponential backoff (10s, 20s, 40s, 80s) before giving up and
         # raising - previously any 500 crashed the whole sync immediately.
         if response.status_code >= 500:
-            if retry_count_5xx >= max_retries_5xx:
-                log.error(
-                    f"{response.status_code} Server Error - Max retries reached for {endpoint_path}"
-                )
-                response.raise_for_status()
-            wait_time = 10 * (2**retry_count_5xx)
-            retry_count_5xx += 1
-            log.warning(
-                f"{response.status_code} Server Error, retrying "
-                f"{retry_count_5xx}/{max_retries_5xx} in {wait_time}s: {endpoint_path}"
+            retry_count_5xx = _handle_5xx(
+                response, retry_count_5xx, max_retries_5xx, endpoint_path
             )
-            time.sleep(wait_time)
             continue
 
         response.raise_for_status()  # Raise error for unexpected HTTP issues
