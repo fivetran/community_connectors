@@ -366,7 +366,7 @@ TABLE_SPECS = {
 | Key | Description |
 |---|---|
 | `primary_keys` | Primary key columns, required unless the table declares a key in BigQuery. Overrides a declared key. For an ingestion-time partitioned table it can include `_PARTITIONTIME` or `_PARTITIONDATE`, see [Primary keys](#primary-keys). |
-| `strategy` | `FULL` or `INCREMENTAL`. |
+| `strategy` | `FULL` or `INCREMENTAL`. Any other value stops the sync with an error. |
 | `cursor_column` | Cursor column for tables that are not column-partitioned. |
 | `cursor_margin_seconds` | How far before the last cursor value a cursor-based read starts. Overrides `CURSOR_MARGIN_SECONDS` (default 3600) for this table. |
 | `include`, `exclude` | Column lists. Primary key and cursor columns are always included. |
@@ -379,7 +379,7 @@ TABLE_SPECS = {
 | `truncate_on_resync` | `True` marks the rows that are not sent again as deleted whenever the table is read again from the start. Defaults to `False`. |
 | `filter` | A condition written like a WHERE clause. See [Filters](#filters). |
 
-Constants at the top of `table_specs.py` control parallelism (`MAX_PARALLEL_TABLES`, `READ_STREAMS_PER_TABLE`), batch size (`BATCH_TARGET_ROWS`), memory use (`FLUSH_MAX_VALUES`, `FLUSH_MAX_BYTES`, `FLUSH_MIN_VALUES`, `FLUSH_INTERVAL_SECONDS`), the cursor margin (`CURSOR_MARGIN_SECONDS`), the optional lookback (`LOOKBACK_DAYS`, `LOOKBACK_PARTITIONS`), the automatic lookback for streamed tables (`STREAMING_GRACE_SECONDS`, `STREAMING_MIN_LOOKBACK`), the margin used to detect modified partitions (`MODIFIED_MARGIN_SECONDS`), and the size at which a fully re-read table triggers a warning (`FULL_REFRESH_WARNING_BYTES`).
+Constants at the top of `table_specs.py` control parallelism (`MAX_PARALLEL_TABLES`, `READ_STREAMS_PER_TABLE`), batch size (`BATCH_TARGET_ROWS`), memory use (`PAGE_CHUNK_ROWS`, `FLUSH_MAX_VALUES`, `FLUSH_MAX_BYTES`, `FLUSH_MIN_VALUES`, `FLUSH_INTERVAL_SECONDS`), the cursor margin (`CURSOR_MARGIN_SECONDS`), the optional lookback (`LOOKBACK_DAYS`, `LOOKBACK_PARTITIONS`), the automatic lookback for streamed tables (`STREAMING_GRACE_SECONDS`, `STREAMING_MIN_LOOKBACK`), the margin used to detect modified partitions (`MODIFIED_MARGIN_SECONDS`), and the size at which a fully re-read table triggers a warning (`FULL_REFRESH_WARNING_BYTES`).
 
 ### Data types
 
@@ -400,7 +400,7 @@ A BigQuery type that is not in this table is left for Fivetran to infer, with a 
 
 ### Memory use
 
-Rows are read as Arrow pages and upserted immediately. The connector never holds a whole table in memory. The SDK holds upserted rows until a checkpoint, and one checkpoint flushes every table being read, so the connector counts the buffered cells (the cells that are sent, plus a weight of `ROW_WEIGHT_CELLS` for every row) and the size of the Arrow pages across all tables. It checkpoints when `FLUSH_MAX_VALUES` values are buffered, when the pages reach `FLUSH_MAX_BYTES` (which catches tables with very long text or JSON cells), or when `FLUSH_MIN_VALUES` are buffered and `FLUSH_INTERVAL_SECONDS` have passed. These checkpoints save the unchanged state, so a failure still re-reads the batch. The checkpoints that save the progress of a finished table or batch are limited to at most one per `FLUSH_INTERVAL_SECONDS`, and a last checkpoint at the end of the sync saves the rest. If a sync fails, at most about a minute of finished tables is read again, which is safe because upserts are idempotent. Lower `FLUSH_MAX_BYTES` or `FLUSH_MAX_VALUES` if a sync runs close to the 4 GB memory limit.
+Rows are read as Arrow pages and upserted immediately. A page is converted and upserted `PAGE_CHUNK_ROWS` rows at a time, and the limits below are checked after every slice. The connector never holds a whole table in memory. The SDK holds upserted rows until a checkpoint, and one checkpoint flushes every table being read, so the connector counts the buffered cells (the cells that are sent, plus a weight of `ROW_WEIGHT_CELLS` for every row) and the size of the Arrow pages across all tables. It checkpoints when `FLUSH_MAX_VALUES` values are buffered, when the pages reach `FLUSH_MAX_BYTES` (which catches tables with very long text or JSON cells), or when `FLUSH_MIN_VALUES` are buffered and `FLUSH_INTERVAL_SECONDS` have passed. These checkpoints save the unchanged state, so a failure still re-reads the batch. The checkpoints that save the progress of a finished table or batch are limited to at most one per `FLUSH_INTERVAL_SECONDS`, and a last checkpoint at the end of the sync saves the rest. If a sync fails, at most about a minute of finished tables is read again, which is safe because upserts are idempotent. Lower `FLUSH_MAX_BYTES` or `FLUSH_MAX_VALUES` if a sync runs close to the 4 GB memory limit.
 
 ## Error handling
 

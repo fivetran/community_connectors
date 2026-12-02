@@ -46,6 +46,7 @@ from table_specs import (
     FLUSH_MAX_BYTES,
     FLUSH_MIN_VALUES,
     FLUSH_INTERVAL_SECONDS,
+    PAGE_CHUNK_ROWS,
     ROW_WEIGHT_CELLS,
     LOOKBACK_DAYS,
     LOOKBACK_PARTITIONS,
@@ -249,10 +250,12 @@ class TablePlan:
         stream: table name, also used as the destination table name
         dataset: dataset the table belongs to, also used as the destination schema
         columns: names of the columns to read
-        column_types: BigQuery type of every selected column
+        column_types: BigQuery type of every column of the table, including the columns that are
+            not read, and the pseudo-columns of an ingestion-time partitioned table
         explicit_columns: columns whose Fivetran type is declared in the schema (a type name,
             or a dict for DECIMAL columns with precision and scale). Other columns are inferred.
-        json_columns: columns of BigQuery type JSON, parsed before upsert
+        json_columns: dict mapping each column that holds JSON values, at any depth, to the
+            description made by _json_spec, used to parse those values before upsert
         primary_keys: primary key columns, possibly empty
         strategy: FULL or INCREMENTAL
         partition_column: column the table is partitioned on, or empty when not column-partitioned
@@ -288,7 +291,7 @@ class TablePlan:
     columns: list
     column_types: dict
     explicit_columns: dict
-    json_columns: set
+    json_columns: dict
     primary_keys: list
     strategy: str
     partition_column: str = ""
@@ -676,6 +679,7 @@ def _validate_specs_offline(refs):
     for ref in refs:
         _schema_change_options(ref.key, ref.spec)
         _cursor_margin(ref.key, ref.spec)
+        _requested_strategy(ref.key, ref.spec)
         keys = ref.spec.get("primary_keys")
         if keys:
             valid = isinstance(keys, (list, tuple)) and len(set(keys)) == len(keys)
@@ -986,6 +990,29 @@ def _lookback_partitions(name, spec, partition_kind, granularity):
     return max(1, math.ceil(days * 24 / hours_per_partition))
 
 
+def _requested_strategy(name, spec):
+    """
+    Read the strategy of a table from its specification. A misspelled value is refused, because
+    it would otherwise be taken for the default and could leave changed rows unsynced.
+    Args:
+        name: table name
+        spec: the table's entry in TABLE_SPECS, or an empty dict
+    Returns:
+        FULL, INCREMENTAL, or an empty string when no strategy is set.
+    Raises:
+        ValueError: when the value is anything else.
+    """
+    value = spec.get("strategy")
+    if value is None or value == "":
+        return ""
+    requested = str(value).strip().upper()
+    if requested not in (__STRATEGY_FULL, __STRATEGY_INCREMENTAL):
+        raise ValueError(
+            f"{name}: strategy must be {__STRATEGY_FULL} or {__STRATEGY_INCREMENTAL}, not {value!r}."
+        )
+    return requested
+
+
 def _choose_strategy(name, spec, partition_column, all_columns):
     """
     Choose the replication strategy and, for tables not partitioned on a column, the cursor column.
@@ -995,18 +1022,20 @@ def _choose_strategy(name, spec, partition_column, all_columns):
         name: table name
         spec: the table's entry in TABLE_SPECS, or an empty dict
         partition_column: the table's partition column, or an empty string
-        all_columns: list of (column_name, bigquery_type) tuples
+        all_columns: list of (column_name, bigquery_type) tuples of the columns that are not
+            arrays, which are the only columns that can be a cursor
     Returns:
         A tuple of (strategy, cursor_column).
     """
-    requested = (spec.get("strategy") or "").upper()
+    requested = _requested_strategy(name, spec)
     cursor_column = ""
     if not partition_column:
         cursor_column = spec.get("cursor_column") or _infer_cursor_column(all_columns)
         configured_type = dict(all_columns).get(cursor_column)
         if spec.get("cursor_column") and configured_type not in CURSOR_COLUMN_TYPES:
             raise ValueError(
-                f"{name}: cursor_column '{cursor_column}' must be a TIMESTAMP, DATETIME or DATE column."
+                f"{name}: cursor_column '{cursor_column}' must be a column of type TIMESTAMP, "
+                "DATETIME or DATE that is not an array."
             )
     if requested == __STRATEGY_FULL or not (partition_column or cursor_column):
         return __STRATEGY_FULL, ""
@@ -1238,7 +1267,10 @@ def _build_plan(ref, table):
     )
     partition_keys = _partition_key_columns(name, keys, all_columns)
     primary_keys = [partition_keys.get(key, key) for key in keys]
-    strategy, cursor_column = _choose_strategy(name, spec, partition_column, all_columns)
+    scalar_columns = [
+        (f.name, _normalize_type(f.field_type)) for f in table.schema if f.mode != "REPEATED"
+    ]
+    strategy, cursor_column = _choose_strategy(name, spec, partition_column, scalar_columns)
     required = [key for key in keys if key not in partition_keys]
     required += [cursor_column] if cursor_column else []
     selected = _select_columns(spec, all_columns, required)
@@ -1255,12 +1287,14 @@ def _build_plan(ref, table):
         project=ref.project,
         key=ref.key,
         columns=[c for c, _ in selected],
-        column_types=_with_pseudo_columns(types, partition_column),
+        # Every source column, not only the selected ones: a filter, the partition column and the
+        # cursor are used in restrictions even when they are not read
+        column_types=_with_pseudo_columns(dict(all_columns), partition_column),
         explicit_columns={
             **_fivetran_column_types(name, table, spec, types),
             **{dest: __PARTITION_KEY_COLUMNS[key][1] for key, dest in partition_keys.items()},
         },
-        json_columns={c for c, t in types.items() if t == "JSON"},
+        json_columns=_json_specs(table, types),
         primary_keys=primary_keys,
         strategy=strategy,
         partition_column=partition_column,
@@ -2188,17 +2222,77 @@ def _highest_cursor(plan, columns):
     return (max(present) if present else None), len(values) - len(present)
 
 
+def _json_spec(field):
+    """
+    Describe where a column holds JSON values, which BigQuery sends as text. A JSON value can be a
+    column, an element of an array, or a field inside a record, at any depth.
+    Args:
+        field: bigquery.SchemaField
+    Returns:
+        None when the column holds no JSON. Otherwise ("json",) for a JSON column, ("record", dict
+        of field name to description) for a record with JSON inside, and ("array", description)
+        for an array of either.
+    """
+    field_type = _normalize_type(field.field_type)
+    if field_type == "JSON":
+        spec = ("json",)
+    elif field_type == "RECORD":
+        inner = {sub.name: _json_spec(sub) for sub in field.fields}
+        inner = {key: value for key, value in inner.items() if value}
+        spec = ("record", inner) if inner else None
+    else:
+        spec = None
+    if spec and field.mode == "REPEATED":
+        return ("array", spec)
+    return spec
+
+
+def _json_specs(table, types):
+    """
+    Find the selected columns that hold JSON values.
+    Args:
+        table: bigquery.Table
+        types: dict of the selected columns and their BigQuery types
+    Returns:
+        Dict mapping column names to the description from _json_spec.
+    """
+    specs = {field.name: _json_spec(field) for field in table.schema if field.name in types}
+    return {column: spec for column, spec in specs.items() if spec}
+
+
+def _decode_json(value, spec):
+    """
+    Turn the JSON text in a value into the data it holds, following the description of the column.
+    Args:
+        value: a value read from BigQuery
+        spec: description from _json_spec
+    Returns:
+        The value with every JSON text replaced by the parsed data.
+    """
+    if value is None:
+        return None
+    kind = spec[0]
+    if kind == "json":
+        return json.loads(value) if isinstance(value, str) else value
+    if kind == "array":
+        return [_decode_json(item, spec[1]) for item in value]
+    return {
+        name: _decode_json(item, spec[1][name]) if name in spec[1] else item
+        for name, item in value.items()
+    }
+
+
 def _parse_json_columns(plan, rows):
     """
-    Turn the text of every JSON column into the value it holds, so that it is sent as JSON.
+    Parse the text of every JSON value, in columns, arrays and records, so that it is sent as JSON.
     Args:
         plan: TablePlan
         rows: list of row dicts, changed in place
     """
-    for column in plan.json_columns:
+    for column, spec in plan.json_columns.items():
         for row in rows:
-            if isinstance(row.get(column), str):
-                row[column] = json.loads(row[column])
+            if column in row:
+                row[column] = _decode_json(row[column], spec)
 
 
 def _page_rows(plan, batch, constants=None):
@@ -2235,9 +2329,39 @@ def _page_rows(plan, batch, constants=None):
     return rows, highest, null_cursor_rows
 
 
+def _send_chunk(plan, chunk, state, progress, constants):
+    """
+    Convert a slice of an Arrow page into rows and upsert them, then checkpoint when the buffered
+    rows are due. Converting a slice at a time keeps the Python rows of a page small, however
+    many rows the page holds.
+    Args:
+        plan: TablePlan
+        chunk: pyarrow RecordBatch of at most PAGE_CHUNK_ROWS rows
+        state: shared state dictionary
+        progress: TableProgress of the table
+        constants: values added to every row, by column, or None
+    Returns:
+        A tuple of (rows upserted, highest cursor value in the chunk or None).
+    """
+    rows, highest, null_cursor_rows = _page_rows(plan, chunk, constants)
+    if null_cursor_rows:
+        progress.add_null_cursor(null_cursor_rows)
+    sent = 0
+    for row in rows:
+        # The 'upsert' operation is used to insert or update data in the destination table.
+        # The first argument is the name of the destination table.
+        # The second argument is a dictionary containing the record to be upserted.
+        op.upsert(table=plan.stream, schema=plan.dataset, data=row)
+        sent += len(row)
+    # Count the cells sent, a weight per row, and the size of the data, which the SDK holds in memory
+    _flush_if_due(state, sent + ROW_WEIGHT_CELLS * len(rows), chunk.nbytes)
+    progress.add_rows(len(rows))
+    return len(rows), highest
+
+
 def _read_stream(ctx, plan, state, session, stream_name, progress, constants=None):
     """
-    Read one Storage Read API stream and upsert every row.
+    Read one Storage Read API stream and upsert every row, a slice of PAGE_CHUNK_ROWS rows at a time.
     Args:
         ctx: ClientContext
         plan: TablePlan
@@ -2254,22 +2378,12 @@ def _read_stream(ctx, plan, state, session, stream_name, progress, constants=Non
     highest = None
     for page in reader.rows(session).pages:
         arrow_page = page.to_arrow()
-        rows, page_highest, null_cursor_rows = _page_rows(plan, arrow_page, constants)
-        if page_highest is not None and (highest is None or page_highest > highest):
-            highest = page_highest
-        if null_cursor_rows:
-            progress.add_null_cursor(null_cursor_rows)
-        sent = 0
-        for row in rows:
-            # The 'upsert' operation is used to insert or update data in the destination table.
-            # The first argument is the name of the destination table.
-            # The second argument is a dictionary containing the record to be upserted.
-            op.upsert(table=plan.stream, schema=plan.dataset, data=row)
-            sent += len(row)
-        count += len(rows)
-        # Count the cells sent, a weight per row, and the page size, which the SDK holds in memory
-        _flush_if_due(state, sent + ROW_WEIGHT_CELLS * len(rows), arrow_page.nbytes)
-        progress.add_rows(len(rows))
+        for offset in range(0, arrow_page.num_rows, PAGE_CHUNK_ROWS):
+            chunk = arrow_page.slice(offset, PAGE_CHUNK_ROWS)
+            sent, chunk_highest = _send_chunk(plan, chunk, state, progress, constants)
+            count += sent
+            if chunk_highest is not None and (highest is None or chunk_highest > highest):
+                highest = chunk_highest
     return count, highest
 
 
@@ -2454,7 +2568,13 @@ def _comparable(column_type, value):
     parsed = value
     if not isinstance(parsed, datetime):
         parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    return parsed.astimezone(timezone.utc).replace(tzinfo=None) if parsed.tzinfo else parsed
+    if parsed.tzinfo is None:
+        return parsed
+    if column_type == "TIMESTAMP":
+        return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    # A DATETIME has no time zone: the offset is dropped without shifting the time, exactly as
+    # _temporal_literal does for the restriction, so pruning agrees with the rows that match
+    return parsed.replace(tzinfo=None)
 
 
 def _may_match(operator, lower, upper, value):

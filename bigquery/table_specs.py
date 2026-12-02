@@ -45,6 +45,12 @@ FLUSH_INTERVAL_SECONDS = 60
 # Extra cells that each row counts for, because a row costs memory beyond its cells
 ROW_WEIGHT_CELLS = 24
 
+# A page that the Storage Read API sends can hold many thousands of rows. It is converted to
+# Python rows and sent this many rows at a time, and the memory limits are checked after every
+# slice, so the rows held in memory do not depend on the size of the page. Several streams run in
+# parallel, and each holds one slice.
+PAGE_CHUNK_ROWS = 10000
+
 # Optional lookback: the newest already-synced partitions that are re-read on every sync. Modified
 # partitions are always re-read, so 0 is the default.
 LOOKBACK_DAYS = 0
