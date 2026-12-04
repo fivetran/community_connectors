@@ -98,11 +98,7 @@ Note: Ensure that the `configuration.json` file is not checked into version cont
 
 ## Requirements file
 
-The connector pins `requests==2.32.5` to ensure consistent behaviour. The `requests` library is pre-installed by the Connector SDK runtime; the pinned version locks it to the release validated with this connector.
-
-```
-requests==2.32.5
-```
+This connector has no additional dependencies beyond what the Connector SDK runtime provides.
 
 > Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `requirements.txt`.
 
