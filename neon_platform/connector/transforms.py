@@ -12,6 +12,9 @@ import hashlib
 # For serializing a row before it is fingerprinted
 import json
 
+# For refusing infinity and NaN in a number column
+import math
+
 # For reading the fraction of a second in an API timestamp
 import re
 
@@ -111,7 +114,8 @@ def as_float(value, issues=None):
         issues: counts of values the sync could not use
 
     Returns:
-        The float, or None when the value is missing or is not a number. A JSON true or false is not a number.
+        The float, or None when the value is missing, is not a number, or is too large for a float. A JSON
+        true or false is not a number.
     """
     if value is None:
         return None
@@ -119,11 +123,14 @@ def as_float(value, issues=None):
         _count(issues)
         return None
     try:
-        return float(value)
+        number = float(value)
     except OverflowError:
         # A whole number too large for a float
+        number = math.inf
+    if not math.isfinite(number):
         _count(issues)
         return None
+    return number
 
 
 def as_bool(value, issues=None):
@@ -468,6 +475,19 @@ def _omitted_metric_value(metric: str, degraded_sources: list):
     return 0
 
 
+def _list_or_empty(value):
+    """
+    Read a consumption list that the API may send as null or leave out when there is no usage.
+
+    Args:
+        value: the field's value
+
+    Returns:
+        An empty list for null or a missing field, otherwise the value unchanged, so a wrong shape still fails
+    """
+    return [] if value is None else value
+
+
 def _list_of_records(value, what: str) -> list:
     """
     Check that a consumption field is a list of objects.
@@ -511,15 +531,14 @@ def build_consumption_rows(
     if "branch_id" in TABLE_CONFIG[table]["columns"]:
         ids["branch_id"] = _require_id(entry, "branch_id", "branch consumption")
     rows = []
-    # A null or missing list means no usage, as an empty list does
-    for period in _list_of_records(entry.get("periods") or [], "periods"):
+    for period in _list_of_records(_list_or_empty(entry.get("periods")), "periods"):
         period_values = {
             "period_id": _require_id(period, "period_id", "a consumption period"),
             "period_plan": as_str(period.get("period_plan"), issues),
             "period_start": parse_timestamp(period.get("period_start"), issues),
             "period_end": parse_timestamp(period.get("period_end"), issues),
         }
-        for frame in _list_of_records(period.get("consumption") or [], "timeframes"):
+        for frame in _list_of_records(_list_or_empty(period.get("consumption")), "timeframes"):
             timeframe_start = parse_timestamp(frame.get("timeframe_start"))
             if timeframe_start is None:
                 raise RecordLayoutError("The API returned consumption without a timeframe_start")

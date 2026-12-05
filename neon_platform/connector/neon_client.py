@@ -84,7 +84,7 @@ class NeonApiError(RuntimeError):
 
 
 class NeonNotFoundError(NeonApiError):
-    """The API answered HTTP 404 with a JSON object: the project or operation in the path no longer exists."""
+    """The API answered HTTP 404 with its error object: the project or operation in the path does not exist."""
 
 
 class ConsumptionUnavailableError(NeonApiError):
@@ -196,29 +196,29 @@ def error_body(response):
         response: the error response
 
     Returns:
-        The decoded JSON object, or None when the body is anything else, such as an HTML page from a proxy
+        The decoded body when it is the API's error object, which always has a code and a text message.
+        None when the body is anything else, such as an HTML page or another service's JSON.
     """
     try:
         body = response.json()
     except ValueError:
         return None
-    return body if isinstance(body, dict) else None
+    if not isinstance(body, dict) or "code" not in body:
+        return None
+    return body if isinstance(body.get("message"), str) else None
 
 
-def error_message(response) -> str:
+def error_message(body) -> str:
     """
-    Read the message field of an API error body.
+    Read the message of an API error body.
 
     Args:
-        response: the error response
+        body: the result of error_body()
 
     Returns:
-        The start of the API's message, or an empty string when the body is not the API's error shape
+        The start of the API's message, or an empty string when the body is not the API's error object
     """
-    body = error_body(response)
-    if body is None or not isinstance(body.get("message"), str):
-        return ""
-    return body["message"].strip()[:__MAX_ERROR_MESSAGE_LENGTH]
+    return "" if body is None else body["message"].strip()[:__MAX_ERROR_MESSAGE_LENGTH]
 
 
 def get_json_with_retry(
@@ -238,7 +238,7 @@ def get_json_with_retry(
         The decoded JSON object
 
     Raises:
-        NeonNotFoundError: on HTTP 404
+        NeonNotFoundError: on an HTTP 404 that carries the API's error object
         ConsumptionUnavailableError: when the organization's plan does not include the endpoint
         NeonApiError: if every attempt fails, the status is not 200, or the body is not a JSON object
     """
@@ -296,16 +296,17 @@ def classify_error(response, label: str, attempts: int) -> NeonApiError:
         attempts: how many attempts were made
 
     Returns:
-        NeonNotFoundError for a 404 the API sent as a JSON object, ConsumptionUnavailableError for the API's
+        NeonNotFoundError for a 404 that carries the API's error object, ConsumptionUnavailableError for the API's
         plan refusal, otherwise NeonApiError with the status and the API's message. A 404 with any other body
         did not come from the API and proves nothing about the record, so it is a plain NeonApiError.
     """
     status_code = response.status_code
-    message = error_message(response)
+    body = error_body(response)
+    message = error_message(body)
     detail = f"{label}: HTTP {status_code} after {attempts} attempt(s)"
     if message:
         detail = f"{detail}: {message}"
-    if status_code == 404 and error_body(response) is not None:
+    if status_code == 404 and body is not None:
         return NeonNotFoundError(detail)
     if status_code == __PLAN_REFUSAL_STATUS and message.casefold().startswith(
         __PLAN_REFUSAL_MESSAGES

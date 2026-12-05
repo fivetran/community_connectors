@@ -5,7 +5,7 @@ for each project and each branch.
 
 Projects, branches and endpoints are read in full on every sync; a row is written only when it changed and is
 marked deleted when the API stops listing it. Operations are read newest first back to the newest one already
-synced. Consumption is read in time windows, and each sync reads the most recent days again.
+synced. Consumption is read in time windows, and a sync that has caught up reads the most recent days again.
 
 See the Technical Reference documentation (https://fivetran.com/docs/connector-sdk/technical-reference)
 and the Best Practices documentation (https://fivetran.com/docs/connector-sdk#connectordevelopmentbestpractices) for details
@@ -73,8 +73,9 @@ __DEFAULT_CONSUMPTION_LOOKBACK_DAYS = MAX_DAILY_LOOKBACK_DAYS
 __DEFAULT_MAX_WINDOWS_PER_SYNC = 20
 __MAX_WINDOWS_PER_SYNC_CEILING = 100
 
-# Every checkpoint writes the whole state, which grows with the number of projects. Up to this many projects,
-# the state is checkpointed after each one; twice as many are checkpointed in pairs, and so on.
+# Every checkpoint writes the whole state, which grows with the number of projects. With fewer projects than
+# this, the state is checkpointed after each one; from this many, after every second one; from twice as many,
+# after every third; and so on.
 __PROJECTS_PER_CHECKPOINT_STEP = 100
 
 
@@ -375,8 +376,10 @@ def update(configuration: dict, state: dict):
         )
         save_state(state, issues)
 
-        # Consumption is read before the projects' own lists, because it is the only data the API stops
-        # returning after a fixed time and a failure further on must not delay it
+        # Consumption is read before the projects' own lists, because the API keeps it for the shortest time
+        # and a failure further on must not delay it. A consumption failure is held until those lists are
+        # synced, so it does not delay them either.
+        consumption_failure = None
         for spec in consumption_tables(settings):
             try:
                 # The time is taken again for each table: after a sync passes midnight UTC, the first day of a
@@ -401,14 +404,22 @@ def update(configuration: dict, state: dict):
                 )
                 log.warning(message)
                 op.warning(message)
+            except neon_client.NeonApiError as e:
+                log.warning(
+                    f"{spec['table']} failed; the sync fails after the project lists are read"
+                )
+                consumption_failure = e
+                break
 
         checkpoint_every = 1 + len(project_ids) // __PROJECTS_PER_CHECKPOINT_STEP
         for position, project_id in enumerate(project_ids, start=1):
             sync_project(client, project_id, state, now, issues, counts)
-            if position % checkpoint_every == 0:
+            if position % checkpoint_every == 0 and position < len(project_ids):
                 save_state(state, issues)
 
         save_state(state, issues)
+        if consumption_failure is not None:
+            raise consumption_failure
 
         summary = ", ".join(f"{name} {count}" for name, count in sorted(counts.items()))
         if not summary:
