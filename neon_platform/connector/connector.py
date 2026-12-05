@@ -58,8 +58,8 @@ from sync_state import prepare_state, save_state
 # Every destination table, and the two written only when hourly consumption is on
 from neon_tables import HOURLY_TABLES, TABLE_CONFIG
 
-# Counts of values and projects a sync could not use
-from transforms import RowIssues
+# Counts of values and projects a sync could not use, and the error for a record that cannot be keyed
+from transforms import RecordLayoutError, RowIssues
 
 # Organization and project ids are lowercase letters, digits and hyphens, at most 60 characters
 __ID_PATTERN = re.compile(r"[a-z0-9-]{1,60}\Z")
@@ -377,8 +377,9 @@ def update(configuration: dict, state: dict):
         save_state(state, issues)
 
         # Consumption is read before the projects' own lists, because the API keeps it for the shortest time
-        # and a failure further on must not delay it. A consumption failure is held until those lists are
-        # synced, so it does not delay them either.
+        # and a failure further on must not delay it. A consumption table that fails is held until the other
+        # tables and those lists are synced, so it does not delay them either. The first failure is raised
+        # at the end.
         consumption_failure = None
         for spec in consumption_tables(settings):
             try:
@@ -404,12 +405,12 @@ def update(configuration: dict, state: dict):
                 )
                 log.warning(message)
                 op.warning(message)
-            except neon_client.NeonApiError as e:
+            except (neon_client.NeonApiError, RecordLayoutError) as e:
                 log.warning(
-                    f"{spec['table']} failed; the sync fails after the project lists are read"
+                    f"{spec['table']} failed and the sync fails after the project lists are read: {e}"
                 )
-                consumption_failure = e
-                break
+                if consumption_failure is None:
+                    consumption_failure = e
 
         checkpoint_every = 1 + len(project_ids) // __PROJECTS_PER_CHECKPOINT_STEP
         for position, project_id in enumerate(project_ids, start=1):

@@ -545,7 +545,7 @@ def build_consumption_rows(
             # Metrics arrive in no fixed order, so they are read by name
             reported = {
                 item.get("metric_name"): item.get("value")
-                for item in _list_of_records(frame.get("metrics") or [], "metrics")
+                for item in _list_of_records(_list_or_empty(frame.get("metrics")), "metrics")
             }
             values = {
                 **ids,

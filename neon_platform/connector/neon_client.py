@@ -196,14 +196,14 @@ def error_body(response):
         response: the error response
 
     Returns:
-        The decoded body when it is the API's error object, which always has a code and a text message.
-        None when the body is anything else, such as an HTML page or another service's JSON.
+        The decoded body when it is the API's error object, which has a text code (often empty) and a text
+        message. None when the body is anything else, such as an HTML page or another service's JSON.
     """
     try:
         body = response.json()
     except ValueError:
         return None
-    if not isinstance(body, dict) or "code" not in body:
+    if not isinstance(body, dict) or not isinstance(body.get("code"), str):
         return None
     return body if isinstance(body.get("message"), str) else None
 

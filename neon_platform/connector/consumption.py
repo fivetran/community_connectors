@@ -210,8 +210,8 @@ def sync_consumption(
     incomplete, the rows are written and the saved position does not move, so the next sync reads the same
     range for the projects that were missing.
 
-    When the reads of one or more syncs reach the bucket in progress without a single row for an organization
-    that has projects, the saved position goes back to where those reads began, and the range is reported.
+    A read that reaches the bucket in progress without a single row, for an organization that has projects, is
+    reported with a warning.
 
     When the API reports that a source failed for a window, the window's rows are still written, with null for
     the metrics that source supplies. The saved position then stops moving for the rest of the sync, so the next
@@ -249,14 +249,11 @@ def sync_consumption(
         # position however long ago that was. The buckets that were recent when the position was saved are
         # read again, because they may have changed since; a read that stopped further back than those
         # continues exactly where it stopped.
-        start = min(saved_next, current_bucket)
-        saved_read_at = _saved_time(saved, table, "read_at")
-        if saved_read_at is not None:
-            start = min(start, saved_read_at - bucket * spec["reread"])
+        saved_read_at = _saved_time(saved, table, "read_at") or saved_next
+        start = min(saved_next, current_bucket, saved_read_at - bucket * spec["reread"])
         # Never earlier than the oldest bucket the API still returns
         start = max(start, current_bucket - bucket * spec["oldest"])
-    # Where the run of reads without a single row began, if the last read ended inside one
-    empty_from = saved.get("empty_from") or start.strftime(__STATE_TIME_FORMAT)
+    first_start = start
 
     batches = project_id_batches(spec, settings, project_ids)
     windows_left = settings["max_windows_per_sync"]
@@ -277,14 +274,11 @@ def sync_consumption(
             log.warning(message)
             op.warning(message)
         if not position_is_frozen:
-            position = {
+            state[CONSUMPTION_STATE][table] = {
                 "next": min(window_end, current_bucket).strftime(__STATE_TIME_FORMAT),
                 "project_filter": project_filter,
                 "read_at": current_bucket.strftime(__STATE_TIME_FORMAT),
             }
-            if counts.get(table, 0) == rows_before:
-                position["empty_from"] = empty_from
-            state[CONSUMPTION_STATE][table] = position
         save_state(state, issues)
         start = window_end
         windows_left -= 1
@@ -293,21 +287,15 @@ def sync_consumption(
         log.info(
             f"{table}: read up to {start.strftime(__STATE_TIME_FORMAT)}; the next sync continues"
         )
-    elif project_ids and not position_is_frozen and counts.get(table, 0) == rows_before:
-        # The API answers a request it cannot serve in full, such as one that names a metric it no longer
-        # knows, with HTTP 200 and no usage. So no rows at all, from the start of the run of empty reads
-        # through the bucket in progress, for an organization that has projects, is reported instead of being
-        # recorded as read. The saved position goes back to where that run began.
+    elif project_ids and counts.get(table, 0) == rows_before:
+        # The API can answer HTTP 200 with no usage for a request it does not serve in full. A read through the
+        # bucket in progress that wrote no row for an organization that has projects is therefore reported on
+        # the dashboard. The position still moves: Neon also returns no usage for periods before an
+        # organization's plan included the endpoint, and those must not be read again on every sync.
         message = (
-            f"{table}: the API returned no usage for {empty_from} to "
+            f"{table}: the API returned no usage for {first_start.strftime(__STATE_TIME_FORMAT)} to "
             f"{end.strftime(__STATE_TIME_FORMAT)} although the organization has projects. No rows were "
-            "written, and the next sync reads the range again."
+            "written for that range."
         )
         log.warning(message)
         op.warning(message)
-        state[CONSUMPTION_STATE][table] = {
-            "next": empty_from,
-            "project_filter": project_filter,
-            "empty_from": empty_from,
-        }
-        save_state(state, issues)
