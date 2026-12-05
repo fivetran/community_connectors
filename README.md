@@ -154,6 +154,7 @@ For SDK installation and setup, visit the main [Fivetran Connector SDK repositor
 - **Microsoft Excel** ([microsoft_excel](https://github.com/fivetran/community_connectors/tree/main/microsoft_excel)) - Sync data from Microsoft Excel files
 - **Microsoft Intune** ([microsoft_intune](https://github.com/fivetran/community_connectors/tree/main/microsoft_intune)) - Retrieve managed devices from Microsoft Intune
 - **n8n** ([n8n](https://github.com/fivetran/community_connectors/tree/main/n8n)) - Sync workflow automation data from n8n
+- **Neon Platform** ([neon_platform/connector](https://github.com/fivetran/community_connectors/tree/main/neon_platform/connector)) - Sync a Neon organization's control-plane data from the Neon management API (projects, branches, compute endpoints, operations, and daily or hourly consumption history per project and per branch), keeping usage and operations history after Neon's own retention ends.
 - **Netlify** ([netlify](https://github.com/fivetran/community_connectors/tree/main/netlify)) - Sync sites, deploys, and forms from Netlify API
 - **News API** ([newsapi](https://github.com/fivetran/community_connectors/tree/main/newsapi)) - Sync news articles from NewsAPI
 - **NOAA** ([noaa](https://github.com/fivetran/community_connectors/tree/main/noaa)) - Sync weather observations from National Weather Service
