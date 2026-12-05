@@ -56,7 +56,7 @@ from snapshots import sync_branches, sync_endpoints, sync_projects
 from sync_state import prepare_state, save_state
 
 # Every destination table, and the two written only when hourly consumption is on
-from tables import HOURLY_TABLES, TABLE_CONFIG
+from neon_tables import HOURLY_TABLES, TABLE_CONFIG
 
 # Counts of values and projects a sync could not use
 from transforms import RowIssues
@@ -72,6 +72,10 @@ __BOOLEAN_VALUES = {"true": True, "false": False}
 __DEFAULT_CONSUMPTION_LOOKBACK_DAYS = MAX_DAILY_LOOKBACK_DAYS
 __DEFAULT_MAX_WINDOWS_PER_SYNC = 20
 __MAX_WINDOWS_PER_SYNC_CEILING = 100
+
+# Every checkpoint writes the whole state, which grows with the number of projects. Up to this many projects,
+# the state is checkpointed after each one; twice as many are checkpointed in pairs, and so on.
+__PROJECTS_PER_CHECKPOINT_STEP = 100
 
 
 def _is_placeholder(value) -> bool:
@@ -323,16 +327,16 @@ def get_current_time() -> datetime:
 
 def sync_project(client, project_id: str, state: dict, now: datetime, issues: RowIssues, counts):
     """
-    Sync one project's branches, endpoints and operations, then checkpoint.
+    Sync one project's branches, endpoints and operations.
 
-    A project deleted after the project list was read answers HTTP 404. It is skipped with its state untouched
-    and counted for a dashboard warning; the next sync no longer finds it in the project list and marks its
+    A project deleted after the project list was read answers HTTP 404. The rest of the project is skipped and
+    it is counted for a dashboard warning; the next sync no longer finds it in the project list and marks its
     rows deleted.
 
     Args:
         client: the paced session
         project_id: the project id
-        state: the sync state, checkpointed when the project is done
+        state: the sync state, updated in place
         now: the time the sync started
         issues: counts of values and projects the sync could not use
         counts: rows written and deleted per table, updated in place
@@ -344,7 +348,6 @@ def sync_project(client, project_id: str, state: dict, now: datetime, issues: Ro
     except neon_client.NeonNotFoundError:
         log.warning(f"Project {project_id} was listed and then not found; skipped for this sync")
         issues.projects_not_found += 1
-    save_state(state, issues)
 
 
 def update(configuration: dict, state: dict):
@@ -372,9 +375,8 @@ def update(configuration: dict, state: dict):
         )
         save_state(state, issues)
 
-        for project_id in project_ids:
-            sync_project(client, project_id, state, now, issues, counts)
-
+        # Consumption is read before the projects' own lists, because it is the only data the API stops
+        # returning after a fixed time and a failure further on must not delay it
         for spec in consumption_tables(settings):
             try:
                 # The time is taken again for each table: after a sync passes midnight UTC, the first day of a
@@ -399,6 +401,12 @@ def update(configuration: dict, state: dict):
                 )
                 log.warning(message)
                 op.warning(message)
+
+        checkpoint_every = 1 + len(project_ids) // __PROJECTS_PER_CHECKPOINT_STEP
+        for position, project_id in enumerate(project_ids, start=1):
+            sync_project(client, project_id, state, now, issues, counts)
+            if position % checkpoint_every == 0:
+                save_state(state, issues)
 
         save_state(state, issues)
 

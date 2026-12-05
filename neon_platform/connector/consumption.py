@@ -20,7 +20,7 @@ from fivetran_connector_sdk import Operations as op
 from sync_state import CONSUMPTION_STATE, save_state, saved_map
 
 # The consumption tables and the metric names of the two consumption endpoints
-from tables import (
+from neon_tables import (
     BRANCH_CONSUMPTION_DAILY_TABLE,
     BRANCH_CONSUMPTION_HOURLY_TABLE,
     BRANCH_METRICS,
@@ -200,13 +200,17 @@ def sync_consumption(
     Read one consumption table from its saved position to the current bucket, one window at a time.
 
     The first sync, and the first sync after org_id or project_ids changes, starts the lookback before the
-    current bucket. Later syncs start a few buckets before the saved position, so recent buckets are read again,
-    and never earlier than the API still holds. The bucket in progress is read on every sync and is never
-    recorded as done.
+    current bucket. A sync after a read that reached the bucket in progress starts a few buckets before the
+    saved position, so recent buckets are read again. A sync after a read that stopped earlier continues exactly
+    where it stopped. No sync starts earlier than the API still holds. The bucket in progress is read on every
+    sync and is never recorded as done.
 
     A read requested by project id covers only the projects the project list returned. When that list was
     incomplete, the rows are written and the saved position does not move, so the next sync reads the same
     range for the projects that were missing.
+
+    When a read reaches the bucket in progress without a single row for an organization that has projects, the
+    saved position goes back to where it was before the read, and the range is reported.
 
     When the API reports that a source failed for a window, the window's rows are still written, with null for
     the metrics that source supplies. The saved position then stops moving for the rest of the sync, so the next
@@ -241,12 +245,16 @@ def sync_consumption(
         start = current_bucket - bucket * spec["lookback"]
     else:
         # The configured lookback applies to the first read only. A later sync continues from its saved
-        # position however long ago that was, back to the oldest bucket the API still returns.
+        # position however long ago that was, back to the oldest bucket the API still returns. Recent buckets
+        # are read again only after a read that reached the bucket in progress, so a read stopped by
+        # max_windows_per_sync loses none of its progress.
+        reread = spec["reread"] if saved.get("caught_up") is True else 0
         start = max(
             current_bucket - bucket * spec["oldest"],
-            min(saved_next, current_bucket) - bucket * spec["reread"],
+            min(saved_next, current_bucket) - bucket * reread,
         )
     first_start = start
+    position_before = state[CONSUMPTION_STATE].get(table)
 
     batches = project_id_batches(spec, settings, project_ids)
     windows_left = settings["max_windows_per_sync"]
@@ -270,6 +278,7 @@ def sync_consumption(
             state[CONSUMPTION_STATE][table] = {
                 "next": min(window_end, current_bucket).strftime(__STATE_TIME_FORMAT),
                 "project_filter": project_filter,
+                "caught_up": window_end >= end,
             }
         save_state(state, issues)
         start = window_end
@@ -282,11 +291,17 @@ def sync_consumption(
     elif project_ids and counts.get(table, 0) == rows_before:
         # The API answers a request it cannot serve in full, such as one that names a metric it no longer
         # knows, with HTTP 200 and no usage. A project that exists has storage usage, so no rows at all for a
-        # range read through the bucket in progress is reported instead of being taken as zero usage.
+        # range read through the bucket in progress is reported instead of being taken as zero usage, and the
+        # saved position goes back to where it was so the range is read again.
         message = (
             f"{table}: the API returned no usage for {first_start.strftime(__STATE_TIME_FORMAT)} to "
             f"{end.strftime(__STATE_TIME_FORMAT)} although the organization has projects. No rows were "
-            "written for that range."
+            "written, and the next sync reads the range again."
         )
         log.warning(message)
         op.warning(message)
+        if position_before is None:
+            state[CONSUMPTION_STATE].pop(table, None)
+        else:
+            state[CONSUMPTION_STATE][table] = position_before
+        save_state(state, issues)

@@ -1,6 +1,6 @@
 """Row building for the Neon Platform connector: one function per table, plus the value coercers they share.
 
-Every builder returns exactly the columns tables.TABLE_CONFIG declares for its table. A value of the wrong type
+Every builder returns exactly the columns neon_tables.TABLE_CONFIG declares for its table. A value of the wrong type
 is written as null and counted in RowIssues, which the connector reports on the Fivetran dashboard. A record
 without its primary key raises RecordLayoutError, because a row that cannot be keyed cannot be written and
 skipping it would look like the record was deleted.
@@ -19,7 +19,7 @@ import re
 from datetime import datetime, timezone
 
 # Every destination table's columns, and the metric prefix each consumption source supplies
-from tables import (
+from neon_tables import (
     BRANCHES_TABLE,
     DEGRADED_SOURCE_METRIC_PREFIXES,
     ENDPOINTS_TABLE,
@@ -34,6 +34,9 @@ __TIMESTAMP_FORMAT_WITH_FRACTION = "%Y-%m-%dT%H:%M:%S.%fZ"
 __FRACTION_PATTERN = re.compile(r"\.(\d+)")
 # A whole number sent as text: ASCII digits with at most one leading minus sign
 __WHOLE_NUMBER_PATTERN = re.compile(r"-?[0-9]+\Z")
+# The range of a LONG column
+__MIN_LONG = -(2**63)
+__MAX_LONG = 2**63 - 1
 __FINGERPRINT_LENGTH = 16
 
 
@@ -75,23 +78,26 @@ def as_int(value, issues=None):
         issues: counts of values the sync could not use
 
     Returns:
-        The int, or None when the value is missing or is not a whole number. A JSON true or false is not a number.
+        The int, or None when the value is missing, is not a whole number, or does not fit a LONG column. A JSON
+        true or false is not a number.
     """
     if value is None:
         return None
+    number = None
     if isinstance(value, bool):
-        _count(issues)
-        return None
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    if isinstance(value, str) and __WHOLE_NUMBER_PATTERN.match(value):
+        pass
+    elif isinstance(value, int):
+        number = value
+    elif isinstance(value, float) and value.is_integer():
+        number = int(value)
+    elif isinstance(value, str) and __WHOLE_NUMBER_PATTERN.match(value):
         try:
-            return int(value)
+            number = int(value)
         except ValueError:
             # int() refuses a digit string longer than the interpreter's limit
             pass
+    if number is not None and __MIN_LONG <= number <= __MAX_LONG:
+        return number
     _count(issues)
     return None
 
@@ -112,7 +118,12 @@ def as_float(value, issues=None):
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         _count(issues)
         return None
-    return float(value)
+    try:
+        return float(value)
+    except OverflowError:
+        # A whole number too large for a float
+        _count(issues)
+        return None
 
 
 def as_bool(value, issues=None):
@@ -500,14 +511,15 @@ def build_consumption_rows(
     if "branch_id" in TABLE_CONFIG[table]["columns"]:
         ids["branch_id"] = _require_id(entry, "branch_id", "branch consumption")
     rows = []
-    for period in _list_of_records(entry.get("periods"), "periods"):
+    # A null or missing list means no usage, as an empty list does
+    for period in _list_of_records(entry.get("periods") or [], "periods"):
         period_values = {
             "period_id": _require_id(period, "period_id", "a consumption period"),
             "period_plan": as_str(period.get("period_plan"), issues),
             "period_start": parse_timestamp(period.get("period_start"), issues),
             "period_end": parse_timestamp(period.get("period_end"), issues),
         }
-        for frame in _list_of_records(period.get("consumption"), "timeframes"):
+        for frame in _list_of_records(period.get("consumption") or [], "timeframes"):
             timeframe_start = parse_timestamp(frame.get("timeframe_start"))
             if timeframe_start is None:
                 raise RecordLayoutError("The API returned consumption without a timeframe_start")

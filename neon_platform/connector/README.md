@@ -71,21 +71,15 @@ fivetran init --template neon_platform/connector
 ```
 
 - `api_key` (required): a Neon API key. See [Authentication](#authentication). A key that holds a space or a character outside printable ASCII is rejected, which catches an invisible character picked up when the key was pasted.
-- `org_id` (required): the ID of the organization to sync, such as `org-example-12345678`. One connection syncs one organization. Changing it makes the next sync read the consumption history again from `consumption_lookback_days` back.
-- `project_ids` (optional): comma-separated project IDs to limit every table to. Defaults to every project of the organization. Changing it makes the next sync read the consumption history again from `consumption_lookback_days` back.
+- `org_id` (required): the ID of the organization to sync, such as `org-example-12345678`. One connection syncs one organization. Changing it marks the previous organization's projects, branches and endpoints deleted, and makes the next sync read the consumption history again from `consumption_lookback_days` back.
+- `project_ids` (optional): comma-separated project IDs to limit every table to. Defaults to every project of the organization. The rows of a project left out of the list stay as they were last synced, and are marked deleted only when the organization no longer has the project. Changing it makes the next sync read the consumption history again from `consumption_lookback_days` back.
 - `sync_hourly_consumption` (optional): `true` also writes `project_consumption_hourly` and `branch_consumption_hourly`. Defaults to `false`.
-- `consumption_lookback_days` (optional): how many days of daily consumption the first sync reads, from 1 to 59. Defaults to `59`, the most the API returns. Later syncs continue from their saved position and do not use this value.
+- `consumption_lookback_days` (optional): how many days before the current day the first sync starts reading daily consumption, from 1 to 59. The day in progress is read as well. Defaults to `59`, the most the API returns. Later syncs continue from their saved position and do not use this value.
 - `max_windows_per_sync` (optional): the most time windows one sync reads for each consumption table, from 1 to 100. A daily window is 10 days and an hourly window is 48 hours. The next sync continues where this one stopped. Defaults to `20`.
 
 An optional key left as its placeholder, or left empty, takes its default.
 
 > Note: When submitting connector code as a community connector in the open-source [Community Connector repository](https://github.com/fivetran/community_connectors/tree/main), ensure the `configuration.json` file has placeholder values. When adding the connector to your production repository, ensure that the `configuration.json` file is not checked into version control to protect sensitive information.
-
-## Requirements file
-
-This connector does not have any dependencies beyond the packages pre-installed in the Connector SDK runtime, so its `pyproject.toml` declares none.
-
-> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in `requirements.txt` or `pyproject.toml`.
 
 ## Authentication
 
@@ -116,7 +110,7 @@ Each list endpoint pages in its own way (refer to `neon_client.py`):
 
 A full page without a cursor, or a cursor the API returns twice, fails the sync.
 
-Consumption is read by time window (refer to `def sync_consumption(client, spec, settings, project_ids, state, now, issues, counts, project_list_is_complete)` in `consumption.py`). A request covers its start and stops before its end, so adjacent windows share no day. The first sync starts `consumption_lookback_days` before the current day. Each later sync starts three days before its saved position (24 hours for the hourly tables), because Neon does not document when a recent day stops changing. That holds however long ago the position was saved, back to the oldest day the API still returns. The day in progress is read on every sync and is never saved as done.
+Consumption is read by time window (refer to `def sync_consumption(client, spec, settings, project_ids, state, now, issues, counts, project_list_is_complete)` in `consumption.py`). A request covers its start and stops before its end, so adjacent windows share no day. Consumption is read right after the project list, before each project's branches, endpoints and operations, because it is the only data the API stops returning after a fixed time. The first sync starts `consumption_lookback_days` before the current day. Once a table's read has reached the day in progress, each later sync starts three days before its saved position (24 hours for the hourly tables), because Neon does not document when a recent day stops changing. That holds however long ago the position was saved, back to the oldest day the API still returns. A read that `max_windows_per_sync` stopped earlier continues exactly where it stopped. The day in progress is read on every sync and is never saved as done.
 
 ## Data handling
 
@@ -163,17 +157,17 @@ Public network transfer and extra branches carry per-project allowances that the
 
 Refer to `def get_json_with_retry(client, path, params, label, delay_seconds)` and `def classify_error(response, label, attempts)` in `neon_client.py`:
 
-- HTTP 429 and 5xx responses, connection errors and timeouts are attempted up to four times with exponential backoff, honouring a `Retry-After` header in seconds up to 120 seconds. A connection dropped while a response body is being read is retried the same way. An HTTP 429 without the header waits at least 30 seconds before each retry, because Neon counts its limits per minute. Requests are paced at 0.1 seconds apart, and 1.25 seconds apart on the consumption endpoints, which Neon limits to about 50 requests per minute per account.
+- HTTP 429, 500, 502, 503 and 504 responses, connection errors and timeouts are attempted up to four times with exponential backoff, honouring a `Retry-After` header in seconds up to 120 seconds. A connection dropped while a response body is being read is retried the same way. An HTTP 429 without the header waits at least 30 seconds before each retry, because Neon counts its limits per minute. Requests are paced at 0.1 seconds apart, and 1.25 seconds apart on the consumption endpoints, which Neon limits to about 50 requests per minute per account.
 - Any other status, a body that is not a JSON object, or a list of the wrong shape fails the sync. No failed or malformed response is read as an empty list, because an empty list would mark rows deleted.
 - A record without its ID fails the sync instead of being skipped (refer to `class RecordLayoutError` in `transforms.py`).
 - On a plan without the consumption history API, Neon answers HTTP 403 with a message that starts "This endpoint is not available" for project usage and "This endpoint requires a v3 paid plan" for branch usage. The connector then skips that consumption table, leaves its saved position where it was, and reports it with `op.warning`. Any other 403 fails the sync.
-- The API refuses a consumption range that starts before its retention (HTTP 406). A sync after a long pause starts at the oldest day the API still returns, and the API no longer returns the days before it. The connector counts that day from the time each consumption table's read starts, so a sync that runs past midnight UTC does not ask for a day the API dropped at midnight.
+- The API refuses a consumption range that starts before its retention (HTTP 406). A sync after a long pause starts at the oldest day the API still returns, and the API no longer returns the days before it. The connector counts that day from the time each consumption table's read starts, not from the start of the sync. A request sent in the seconds after midnight UTC can still ask for the day the API has just dropped; that sync fails and the next one reads the range.
 - When Neon reports that a usage source could not be read (`degraded_sources`), the window's rows are still written, with null instead of `0` for the metrics of that source. The table's saved position stops moving for the rest of the sync, so the next sync reads the window again, and the window is named in an `op.warning`.
 - The project list can report projects it could not read in time (`unavailable_project_ids`). Those projects are not synced, no project is marked deleted on that sync, and the count is reported with `op.warning`. Consumption that is requested by project (branch usage always, and project usage when `project_ids` is set) is still written for the projects that were read, and its saved position does not move, so the next sync reads the same range for the projects that were missing.
-- The API answers HTTP 200 with no usage when a request names a metric it does not know. A project that exists has storage usage, so when a consumption table's read reaches the day in progress and returned no usage at all for an organization that has projects, the connector reports the range with `op.warning` instead of treating it as zero usage.
-- A project deleted between the project list and its own requests answers HTTP 404. It is skipped for that sync with an `op.warning`, and the next sync marks its rows deleted.
-- A value of an unexpected type is written as null. The number of such values is reported with `op.warning` at each checkpoint (refer to `def report_issues(issues)` in `sync_state.py`).
-- State is saved after the project list, after each project, after each page of a long operations read and after each consumption window, so a failed sync resumes from the last of these it finished.
+- The API answers HTTP 200 with no usage when a request names a metric it does not know. A project that exists has storage usage, so when a consumption table's read reaches the day in progress and returned no usage at all for an organization that has projects, the connector reports the range with `op.warning` instead of treating it as zero usage, and puts the table's saved position back where it was so the next sync reads the range again.
+- A project deleted between the project list and its own requests answers HTTP 404. It is skipped for that sync with an `op.warning`, and the next sync marks its rows deleted. A 404 whose body is not the API's JSON is a failure like any other status.
+- A value of an unexpected type, or a number too large for its column, is written as null. The number of such values is reported with `op.warning` at each checkpoint (refer to `def report_issues(issues)` in `sync_state.py`).
+- State is saved after the project list, after each consumption window, after each project (every few projects in an organization with 100 or more) and after each page of a long operations read, so a failed sync resumes from the last of these it finished.
 
 ## Tables created
 
@@ -329,7 +323,7 @@ One row per branch, billing period and day with recorded usage, from `GET /consu
 
 | Column | Type | Description | Primary key |
 |---|---|---|---|
-| `project_id` | STRING | Project ID. It can name a deleted project that the `projects` table never held | Yes |
+| `project_id` | STRING | Project ID | Yes |
 | `branch_id` | STRING | Branch ID | Yes |
 | `period_id` | STRING | ID of the billing period the usage belongs to | Yes |
 | `timeframe_start` | UTC_DATETIME | Start of the day the usage was recorded in, in UTC | Yes |
@@ -366,7 +360,7 @@ Written only when `sync_hourly_consumption` is `true`. It has the columns and pr
 ## Additional files
 
 - **`neon_client.py`** – The Neon management API client: request pacing, retries with backoff, error classification, and one function per list endpoint that returns a page and the cursor for the next.
-- **`tables.py`** – The destination tables and the metric names of the two consumption endpoints.
+- **`neon_tables.py`** – The destination tables and the metric names of the two consumption endpoints.
 - **`transforms.py`** – Row building for every table, value coercion, timestamp normalization and row fingerprints. It makes no HTTP calls.
 - **`snapshots.py`** – The projects, branches and endpoints sync: write the rows that changed and mark deleted the rows a complete list no longer holds.
 - **`operation_log.py`** – The operations sync: newest first back to the saved high-water mark, plus another read of operations that had not finished.
@@ -378,7 +372,7 @@ Written only when `sync_hourly_consumption` is `true`. It has the columns and pr
 
 - The connector reads the Neon management API at `console.neon.tech`. It does not read Databricks Lakebase, which is managed through Databricks APIs.
 - A Fivetran full re-sync clears the connector's state and keeps the destination rows. A project, branch or endpoint deleted at Neon before the re-sync is no longer known to the connector, so its row is not marked deleted afterwards.
-- The state holds one short fingerprint per project, branch and endpoint. An organization with a very large number of branches has a correspondingly large state.
+- The state holds one short fingerprint per project, branch and endpoint. An organization with a very large number of branches has a correspondingly large state. Every checkpoint writes the whole state, so an organization with 100 or more projects is checkpointed after every second project, one with 200 or more after every third, and so on.
 - The first sync of a project reads every operation the API still holds for it. On a busy project that is many pages, and the read continues on the next sync if this one stops.
 - Consumption history starts when the organization moved to a plan that includes it, so earlier days return no usage.
 

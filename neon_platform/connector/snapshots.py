@@ -23,7 +23,7 @@ from sync_state import (
 )
 
 # Destination table names
-from tables import BRANCHES_TABLE, ENDPOINTS_TABLE, PROJECTS_TABLE
+from neon_tables import BRANCHES_TABLE, ENDPOINTS_TABLE, PROJECTS_TABLE
 
 # Row building and fingerprints
 from transforms import (
@@ -141,7 +141,12 @@ def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts
             break
         cursor = next_cursor
 
-    missing = [project_id for project_id in selected if project_id not in current]
+    # A configured project the API timed out on is reported as unread below, not as missing
+    missing = [
+        project_id
+        for project_id in selected
+        if project_id not in current and project_id not in unavailable
+    ]
     if missing:
         message = (
             f"{len(missing)} of the configured project_ids are not in the organization's project list: "

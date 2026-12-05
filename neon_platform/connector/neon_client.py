@@ -84,7 +84,7 @@ class NeonApiError(RuntimeError):
 
 
 class NeonNotFoundError(NeonApiError):
-    """The API answered HTTP 404: the project or operation named in the path no longer exists."""
+    """The API answered HTTP 404 with a JSON object: the project or operation in the path no longer exists."""
 
 
 class ConsumptionUnavailableError(NeonApiError):
@@ -188,6 +188,23 @@ def wait_for_turn(client: NeonClient, delay_seconds: float):
     client.last_request_at = time.monotonic()
 
 
+def error_body(response):
+    """
+    Read an API error body.
+
+    Args:
+        response: the error response
+
+    Returns:
+        The decoded JSON object, or None when the body is anything else, such as an HTML page from a proxy
+    """
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    return body if isinstance(body, dict) else None
+
+
 def error_message(response) -> str:
     """
     Read the message field of an API error body.
@@ -198,11 +215,8 @@ def error_message(response) -> str:
     Returns:
         The start of the API's message, or an empty string when the body is not the API's error shape
     """
-    try:
-        body = response.json()
-    except ValueError:
-        return ""
-    if not isinstance(body, dict) or not isinstance(body.get("message"), str):
+    body = error_body(response)
+    if body is None or not isinstance(body.get("message"), str):
         return ""
     return body["message"].strip()[:__MAX_ERROR_MESSAGE_LENGTH]
 
@@ -282,15 +296,16 @@ def classify_error(response, label: str, attempts: int) -> NeonApiError:
         attempts: how many attempts were made
 
     Returns:
-        NeonNotFoundError for a 404, ConsumptionUnavailableError for the API's plan refusal, otherwise
-        NeonApiError with the status and the API's message
+        NeonNotFoundError for a 404 the API sent as a JSON object, ConsumptionUnavailableError for the API's
+        plan refusal, otherwise NeonApiError with the status and the API's message. A 404 with any other body
+        did not come from the API and proves nothing about the record, so it is a plain NeonApiError.
     """
     status_code = response.status_code
     message = error_message(response)
     detail = f"{label}: HTTP {status_code} after {attempts} attempt(s)"
     if message:
         detail = f"{detail}: {message}"
-    if status_code == 404:
+    if status_code == 404 and error_body(response) is not None:
         return NeonNotFoundError(detail)
     if status_code == __PLAN_REFUSAL_STATUS and message.casefold().startswith(
         __PLAN_REFUSAL_MESSAGES

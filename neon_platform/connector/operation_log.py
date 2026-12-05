@@ -21,14 +21,14 @@ from fivetran_connector_sdk import Operations as op
 from sync_state import OPERATIONS_STATE, save_state, saved_map
 
 # The destination table name
-from tables import OPERATIONS_TABLE
+from neon_tables import OPERATIONS_TABLE
 
 # Row building and timestamp comparison
 from transforms import RowIssues, build_operation_row, timestamp_value
 
 # Operations in these states will not change again. An operation in any other state is read again on later
 # syncs, for up to __OPEN_OPERATION_DAYS after it was created.
-__TERMINAL_OPERATION_STATUSES = ("finished", "error", "cancelled", "skipped")
+__TERMINAL_OPERATION_STATUSES = ("finished", "failed", "error", "cancelled", "skipped")
 __OPEN_OPERATION_DAYS = 7
 
 
