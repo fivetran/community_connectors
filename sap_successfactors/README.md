@@ -83,7 +83,7 @@ Bearer token mode (if managing token issuance externally):
 }
 ```
 
-Note: Ensure that the `configuration.json` file is not checked into version control to protect sensitive information.
+> Note: Ensure that the `configuration.json` file is not checked into version control to protect sensitive information.
 
 - `sf_api_url` — SAP SuccessFactors OData v2 API base URL for your data center (e.g. `https://api4.sapsf.com/odata/v2`). Required. Find your data center URL in SAP SuccessFactors Admin Center under Company System and Logo Settings.
 - `sf_client_id` — OAuth 2.0 client ID registered in SAP SuccessFactors. Required when using OAuth authentication.

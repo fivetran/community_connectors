@@ -33,10 +33,16 @@ import xml.etree.ElementTree as ET
 # Third-party
 import requests
 
-# Fivetran Connector SDK
+# Import required classes from fivetran_connector_sdk
 from fivetran_connector_sdk import Connector
+
+# For enabling Logs in your connector code
 from fivetran_connector_sdk import Logging as log
+
+# For supporting Data operations like upsert(), update(), delete() and checkpoint()
 from fivetran_connector_sdk import Operations as op
+
+# Configuration constants (entity list, rate limits, field mappings, etc.)
 from constants import *  # noqa: F401,F403
 
 _NON_IDENTIFIER_CHARACTER = re.compile(r"[^0-9a-zA-Z_]+")
