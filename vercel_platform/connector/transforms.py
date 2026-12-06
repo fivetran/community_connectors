@@ -297,7 +297,7 @@ def ms_timestamp(value, issues=None):
     Returns:
         The UTC time as YYYY-MM-DDTHH:MM:SSZ, with six fraction digits when the time has milliseconds, or None.
         None is not counted for a missing value or zero, which means the time is not set. It is counted for a
-        value that is not a whole number, or that falls at or before 1970 or in or after the year 3000.
+        value that is not a whole number, or that falls before 1970 or in or after the year 3000.
     """
     milliseconds = as_int(value, issues)
     if milliseconds is None or milliseconds == 0:

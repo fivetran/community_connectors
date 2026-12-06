@@ -109,7 +109,7 @@ def report_issues(issues: RowIssues):
     if issues.unusable_values:
         message = (
             f"Wrote null for {issues.unusable_values} value(s) the API sent in an unexpected type or out of "
-            "range, or creation time(s) it left out."
+            "range, or creation time(s) it left out or sent as zero."
         )
         log.warning(message)
         op.warning(message)

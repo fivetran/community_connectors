@@ -94,7 +94,8 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
         counts: rows written per table, updated in place
 
     Raises:
-        RecordLayoutError: if a first window's deployments have no usable creation time
+        RecordLayoutError: if a deployment has no id, or a first window's deployments have no usable creation
+            time
         VercelApiError: if a page cannot be read, other than a 404 for a configured project
     """
     for scope in scopes(settings):
@@ -175,8 +176,10 @@ def sync_events(client, settings: dict, state: dict, now_ms: int, issues: RowIss
         counts: rows written per table, updated in place
 
     Raises:
-        VercelApiError: if a full page of events all share one millisecond, which no until value can page past
-        RecordLayoutError: if a full page has no usable createdAt, or a first window's events have none
+        VercelApiError: if a page cannot be read, or a full page of events all share one millisecond, which no
+            until value can page past
+        RecordLayoutError: if an event has no id, a full page has no usable createdAt, or a first window's
+            events have none
     """
     for scope in scopes(settings):
         entry = _entry(state, EVENTS_STATE, scope)
