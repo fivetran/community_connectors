@@ -525,7 +525,7 @@ def build_consumption_rows(
         The rows, which is an empty list for a project or branch with no usage recorded in the range
 
     Raises:
-        RecordLayoutError: if the entry lacks an id, a period id or a timeframe start
+        RecordLayoutError: if the entry lacks an id, a period id or a timeframe start, or a metric has no name
     """
     ids = {"project_id": _require_id(entry, "project_id", "consumption")}
     if "branch_id" in TABLE_CONFIG[table]["columns"]:
@@ -543,10 +543,11 @@ def build_consumption_rows(
             if timeframe_start is None:
                 raise RecordLayoutError("The API returned consumption without a timeframe_start")
             # Metrics arrive in no fixed order, so they are read by name
-            reported = {
-                item.get("metric_name"): item.get("value")
-                for item in _list_of_records(_list_or_empty(frame.get("metrics")), "metrics")
-            }
+            reported = {}
+            for item in _list_of_records(_list_or_empty(frame.get("metrics")), "metrics"):
+                if not isinstance(item.get("metric_name"), str):
+                    raise RecordLayoutError("The API returned a consumption metric without a name")
+                reported[item["metric_name"]] = item.get("value")
             values = {
                 **ids,
                 **period_values,

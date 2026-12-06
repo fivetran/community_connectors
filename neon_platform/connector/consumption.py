@@ -295,7 +295,7 @@ def sync_consumption(
         message = (
             f"{table}: the API returned no usage for {first_start.strftime(__STATE_TIME_FORMAT)} to "
             f"{end.strftime(__STATE_TIME_FORMAT)} although the organization has projects. No rows were "
-            "written for that range."
+            "written for that range. If usage was expected, a full re-sync reads the range again."
         )
         log.warning(message)
         op.warning(message)
