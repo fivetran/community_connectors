@@ -77,6 +77,11 @@ __MAX_WINDOWS_PER_SYNC_CEILING = 100
 # this, the state is checkpointed after each one; from this many, after every second one; from twice as many,
 # after every third; and so on.
 __PROJECTS_PER_CHECKPOINT_STEP = 100
+# A project whose own lists fail is held until the other projects are read. This many failed projects in a row
+# mean the API is failing, not one project, so the sync stops there instead of retrying through the rest.
+__MAX_PROJECT_FAILURES_IN_A_ROW = 3
+# Statuses that are about the key or the account, never about one project
+__ACCOUNT_WIDE_STATUSES = (401, 403, 429)
 
 
 def _is_placeholder(value) -> bool:
@@ -412,15 +417,35 @@ def update(configuration: dict, state: dict):
                 if consumption_failure is None:
                     consumption_failure = e
 
+        # A project whose branches, endpoints or operations cannot be read is held the same way, so one
+        # project that keeps failing does not stop the projects listed after it on every sync
+        project_failure = None
+        failures_in_a_row = 0
         checkpoint_every = 1 + len(project_ids) // __PROJECTS_PER_CHECKPOINT_STEP
         for position, project_id in enumerate(project_ids, start=1):
-            sync_project(client, project_id, state, now, issues, counts)
+            try:
+                sync_project(client, project_id, state, now, issues, counts)
+                failures_in_a_row = 0
+            except (neon_client.NeonApiError, RecordLayoutError) as e:
+                if getattr(e, "status_code", None) in __ACCOUNT_WIDE_STATUSES:
+                    # A refused key or a rate limit is not about this project, so the next one would fail too
+                    raise
+                log.warning(
+                    f"Project {project_id} failed and the sync fails after the other projects are read: {e}"
+                )
+                if project_failure is None:
+                    project_failure = e
+                failures_in_a_row += 1
+                if failures_in_a_row >= __MAX_PROJECT_FAILURES_IN_A_ROW:
+                    break
             if position % checkpoint_every == 0 and position < len(project_ids):
                 save_state(state, issues)
 
         save_state(state, issues)
         if consumption_failure is not None:
             raise consumption_failure
+        if project_failure is not None:
+            raise project_failure
 
         summary = ", ".join(f"{name} {count}" for name, count in sorted(counts.items()))
         if not summary:

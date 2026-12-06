@@ -85,7 +85,7 @@ __PATH_SAFE_CHARACTERS = ""
 
 
 class NeonApiError(RuntimeError):
-    """The API returned something the connector cannot use, so the sync stops instead of losing data."""
+    """The API returned something the connector cannot use, so the sync fails instead of losing data."""
 
     # The HTTP status the API answered with, or None when the failure was not an HTTP status
     status_code = None

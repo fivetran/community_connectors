@@ -38,6 +38,7 @@ from neon_tables import BRANCHES_TABLE, ENDPOINTS_TABLE, PROJECTS_TABLE
 
 # Row building and fingerprints
 from transforms import (
+    RecordLayoutError,
     RowIssues,
     build_branch_row,
     build_endpoint_row,
@@ -165,8 +166,10 @@ def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts
         project_id for project_id in progress.get("project_ids") or [] if project_id in current
     ]
     unavailable = {str(project_id) for project_id in progress.get("unavailable") or []}
+    listed = 0
     while True:
         raws, next_cursor, page_unavailable = page
+        listed += len(raws)
         unavailable.update(page_unavailable)
         rows = [build_project_row(raw, issues) for raw in raws]
         if selected:
@@ -229,12 +232,25 @@ def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts
         state[PROJECTS_STATE] = {**known, **current}
         return project_ids, False
 
+    if known and not listed:
+        # An empty list is a valid answer for an organization whose projects were all deleted, so the rows are
+        # marked deleted. It is also what a wrong answer looks like, so it is reported instead of passing
+        # silently.
+        message = (
+            f"The API returned no projects for an organization that had {len(known)} at the last sync. Their "
+            "rows are marked deleted. If the projects still exist, the next sync writes them again."
+        )
+        log.warning(message)
+        op.warning(message)
+
     deleted = sorted(set(known) - set(current) - set(unselected))
     delete_missing_rows(PROJECTS_TABLE, known, {**current, **unselected}, counts)
     for project_id in deleted:
         forget_project(project_id, state, counts)
     state[PROJECTS_STATE] = {**current, **unselected}
-    return project_ids, True
+    # After an empty answer for an organization that had projects, the list is reported as incomplete, which
+    # holds the position of the usage that is requested for the listed projects
+    return project_ids, not (known and not listed)
 
 
 def sync_branches(client, project_id: str, state: dict, issues: RowIssues, counts):
@@ -288,6 +304,13 @@ def sync_branches(client, project_id: str, state: dict, issues: RowIssues, count
         # is incomplete, so nothing is marked deleted from it.
         interrupted.pop(project_id, None)
         state[BRANCHES_STATE][project_id] = {**known, **current}
+        raise
+    except (neon_client.NeonApiError, RecordLayoutError):
+        # Any other failure leaves the project to be read again. If it happened before this read saved a page
+        # position of its own, the one it started from is put back, because the sync can go on to checkpoint
+        # the state and the branches that position recorded must stay known.
+        if progress and project_id not in interrupted:
+            interrupted[project_id] = progress
         raise
     interrupted.pop(project_id, None)
     if resumed:

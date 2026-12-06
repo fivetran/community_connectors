@@ -44,7 +44,7 @@ __FINGERPRINT_LENGTH = 16
 
 
 class RecordLayoutError(RuntimeError):
-    """A record lacks a field its row cannot be keyed without, so the sync stops instead of skipping it."""
+    """A record lacks a field its row cannot be keyed without, so the sync fails instead of skipping it."""
 
 
 class RowIssues:
