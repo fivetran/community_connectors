@@ -82,6 +82,22 @@ def forget_scope(state: dict, table: str, scope: str):
         section.pop(scope, None)
 
 
+def upsert_row(table: str, row: dict, counts: dict):
+    """
+    Upsert one row and count it.
+
+    Args:
+        table: the destination table
+        row: the row
+        counts: rows written per table, updated in place
+    """
+    # The 'upsert' operation is used to insert or update data in the destination table.
+    # The first argument is the name of the destination table.
+    # The second argument is a dictionary containing the record to be upserted.
+    op.upsert(table=table, data=row)
+    counts[table] = counts.get(table, 0) + 1
+
+
 def report_issues(issues: RowIssues):
     """
     Report what the sync could not use since the last checkpoint, in the connector log and on the Fivetran
@@ -98,6 +114,20 @@ def report_issues(issues: RowIssues):
         message = (
             f"Skipped the domains of {issues.projects_not_found} project(s) the API listed and then reported "
             "as not found. The next sync reads the project list again."
+        )
+        log.warning(message)
+        op.warning(message)
+    if issues.cron_definitions_skipped:
+        message = (
+            f"Skipped {issues.cron_definitions_skipped} cron definition(s) without a path or schedule. No cron "
+            "job of their project was marked deleted on this sync."
+        )
+        log.warning(message)
+        op.warning(message)
+    if issues.projects_not_listed:
+        message = (
+            f"{issues.projects_not_listed} configured project ID(s) are not in the team's project list. Check "
+            "project_ids: an ID is case-sensitive, and a deleted project's history is still read."
         )
         log.warning(message)
         op.warning(message)

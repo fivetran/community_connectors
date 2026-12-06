@@ -16,7 +16,7 @@ from fivetran_connector_sdk import Logging as log
 from fivetran_connector_sdk import Operations as op
 
 # The state keys, the delete-tracking key lists and the checkpoint
-from sync_state import LIST_PROGRESS_STATE, forget_scope, known_keys, save_state
+from sync_state import LIST_PROGRESS_STATE, forget_scope, known_keys, save_state, upsert_row
 
 # Destination table names
 from vercel_tables import (
@@ -35,28 +35,13 @@ from transforms import (
     build_project_domain_row,
     build_project_row,
     build_team_row,
+    project_id_of,
 )
 
 # Joins the path and schedule of a cron job into one saved key; it cannot occur in either
 __KEY_SEPARATOR = "\x1f"
 # The statuses that mean the API refused a saved page cursor as sent
 __REFUSED_CURSOR_STATUSES = (400, 404, 410, 422)
-
-
-def _upsert(table: str, row: dict, counts: dict):
-    """
-    Upsert one row and count it.
-
-    Args:
-        table: the destination table
-        row: the row
-        counts: rows written per table, updated in place
-    """
-    # The 'upsert' operation is used to insert or update data in the destination table.
-    # The first argument is the name of the destination table.
-    # The second argument is a dictionary containing the record to be upserted.
-    op.upsert(table=table, data=row)
-    counts[table] = counts.get(table, 0) + 1
 
 
 def _delete(table: str, keys: dict, counts: dict):
@@ -160,7 +145,7 @@ def sync_team(client, settings: dict, issues: RowIssues, counts: dict):
         issues: counts of values the sync could not use
         counts: rows written per table, updated in place
     """
-    _upsert(TEAM_TABLE, build_team_row(read_team(client, settings), issues), counts)
+    upsert_row(TEAM_TABLE, build_team_row(read_team(client, settings), issues), counts)
 
 
 def sync_cron_jobs(raw_project: dict, project_id: str, state: dict, issues, counts: dict):
@@ -177,11 +162,16 @@ def sync_cron_jobs(raw_project: dict, project_id: str, state: dict, issues, coun
     """
     known = known_keys(state, PROJECT_CRON_JOB_TABLE, project_id)
     current = []
-    for row in build_cron_job_rows(raw_project, issues):
-        _upsert(PROJECT_CRON_JOB_TABLE, row, counts)
+    rows, skipped = build_cron_job_rows(raw_project, issues)
+    for row in rows:
+        upsert_row(PROJECT_CRON_JOB_TABLE, row, counts)
         key = _cron_key(row)
         _remember(known, key)
         current.append(key)
+    if skipped:
+        # A definition that could not be read may be one of the saved ones, so none is marked deleted
+        issues.cron_definitions_skipped += skipped
+        return
     for key in [key for key in known if key not in current]:
         _delete_cron(project_id, key, counts)
     known[:] = current
@@ -210,7 +200,7 @@ def sync_project_domains(client, project_id: str, state: dict, issues, counts: d
             rows, cursor = vercel_client.fetch_project_domains_page(client, project_id, cursor)
             for raw in rows:
                 row = build_project_domain_row(raw, project_id, issues)
-                _upsert(PROJECT_DOMAIN_TABLE, row, counts)
+                upsert_row(PROJECT_DOMAIN_TABLE, row, counts)
                 _remember(known, row["name"])
                 current.append(row["name"])
             if cursor is None:
@@ -354,11 +344,11 @@ def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts
     known = known_keys(state, PROJECT_TABLE)
 
     def handle_project(raw, listed):
-        project_id = build_project_row(raw)["id"]
+        project_id = project_id_of(raw)
         if project_id in listed:
             return None
         if not selected or project_id in selected:
-            _upsert(PROJECT_TABLE, build_project_row(raw, issues), counts)
+            upsert_row(PROJECT_TABLE, build_project_row(raw, issues), counts)
             _remember(known, project_id)
             sync_cron_jobs(raw, project_id, state, issues, counts)
             sync_project_domains(client, project_id, state, issues, counts)
@@ -375,6 +365,7 @@ def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts
     )
     if not complete:
         return
+    issues.projects_not_listed += sum(1 for project_id in selected if project_id not in listed)
     for project_id in list(known):
         if project_id not in listed:
             forget_project(project_id, state, counts, mark_deleted=True)
@@ -399,7 +390,7 @@ def sync_domains(client, state: dict, issues: RowIssues, counts: dict):
         row = build_domain_row(raw, issues)
         if row["id"] in listed:
             return None
-        _upsert(DOMAIN_TABLE, row, counts)
+        upsert_row(DOMAIN_TABLE, row, counts)
         _remember(known, row["id"])
         return row["id"]
 

@@ -19,11 +19,8 @@ from zoneinfo import ZoneInfo
 # The paced, retrying client for the Vercel REST API
 import vercel_client
 
-# For supporting Data operations like upsert(), update(), delete() and checkpoint()
-from fivetran_connector_sdk import Operations as op
-
 # The state key and the checkpoint
-from sync_state import BILLING_STATE, save_state
+from sync_state import BILLING_STATE, save_state, upsert_row
 
 # Destination table name
 from vercel_tables import BILLING_CHARGE_TABLE
@@ -34,6 +31,8 @@ from transforms import RowIssues, build_billing_charge_row
 BILLING_TIME_ZONE = ZoneInfo("America/Los_Angeles")
 # The API returns rows dated up to this many days after today
 DAYS_AFTER_TODAY = 2
+# The oldest day a sync asks for, in days before today: the one year the endpoint answers
+OLDEST_DAY = 365
 
 
 def billing_today(now: datetime) -> date:
@@ -88,6 +87,8 @@ def billing_days(settings: dict, state: dict, now: datetime) -> list:
         # The lookback never reaches before the history the first sync read
         lookback = min(settings["billing_lookback_days"], settings["billing_history_days"])
         first = min(saved, today - timedelta(days=lookback))
+    # The endpoint keeps about a year of charges, so a sync after a long pause starts at the oldest day it serves
+    first = max(first, today - timedelta(days=OLDEST_DAY))
     return [first + timedelta(days=n) for n in range((last - first).days + 1)]
 
 
@@ -108,10 +109,6 @@ def sync_billing(client, settings: dict, state: dict, now: datetime, issues: Row
         for raw in vercel_client.fetch_billing_charges(
             client, day.isoformat(), next_day.isoformat()
         ):
-            # The 'upsert' operation is used to insert or update data in the destination table.
-            # The first argument is the name of the destination table.
-            # The second argument is a dictionary containing the record to be upserted.
-            op.upsert(table=BILLING_CHARGE_TABLE, data=build_billing_charge_row(raw, issues))
-            counts[BILLING_CHARGE_TABLE] = counts.get(BILLING_CHARGE_TABLE, 0) + 1
+            upsert_row(BILLING_CHARGE_TABLE, build_billing_charge_row(raw, issues), counts)
         state[BILLING_STATE]["resume_from"] = next_day.isoformat()
         save_state(state, issues)

@@ -56,7 +56,7 @@ fivetran init --template vercel_platform/connector
 - Reads billing charges one day at a time, in Vercel's Los Angeles billing days, and reads the most recent days again on every sync.
 - Keeps an explicit list of fields for every table. Emails, names, usernames, commit messages, environment variable values, invite codes, billing addresses and protection bypass secrets are never read into a row.
 - Sends `GET` requests only.
-- Provides a setup form with one field per configuration key and a setup test that reads the team, its domains, its billing charges and its events.
+- Provides a setup form with one field per configuration key and a setup test that reads the team, its domains and its billing charges, and then either its events or, with `project_ids` set, its project list to confirm every configured ID exists.
 
 ## Configuration file
 
@@ -75,7 +75,7 @@ fivetran init --template vercel_platform/connector
 
 - `api_token` (required): a Vercel access token scoped to the team. See [Authentication](#authentication). A token that holds a space or a character outside printable ASCII is rejected, which catches an invisible character picked up when it was pasted.
 - `team_id` (optional): the team to sync, such as `team_exampleTeamId0001`. A token scoped to one team needs none. With a token that reads several teams, the sync fails until it is set. When set, it is sent as `teamId` with every request.
-- `project_ids` (optional): comma-separated project IDs, such as `prj_exampleProjectId01`, to limit `project`, `project_cron_job`, `project_domain`, `deployment` and `event` to. Defaults to every project of the team. `billing_charge` always covers the whole team, because the billing endpoint has no project filter. Deployments and events are requested for every listed ID whether or not the team still has the project. A project removed from the list keeps the rows it has; they are not marked deleted.
+- `project_ids` (optional): comma-separated project IDs, such as `prj_exampleProjectId01`, to limit `project`, `project_cron_job`, `project_domain`, `deployment` and `event` to. Defaults to every project of the team. `billing_charge` always covers the whole team, because the billing endpoint has no project filter. IDs are case-sensitive. Deployments and events are requested for every listed ID whether or not the team still has the project, and an ID the team's project list does not hold is reported with `op.warning`. A project removed from the list keeps the rows it has; they are not marked deleted.
 - `deployment_history_days` (optional): how many days back the first sync reads deployments, from 1 to 3650. Defaults to `90`.
 - `deployment_lookback_hours` (optional): how many hours before the newest deployment already synced each later sync starts, from 1 to 720. Defaults to `24`.
 - `billing_history_days` (optional): how many days back the first sync reads billing charges, from 1 to 365. Defaults to `90`. The billing endpoint answers at most one year.
@@ -107,21 +107,21 @@ Each list endpoint pages in its own way (refer to `vercel_client.py`):
 - Projects (`def fetch_projects_page(client, cursor)`) are requested 100 at a time. `pagination.next` is a number that goes into `from`, and each next page starts with the last project of the page before it, so a project already listed is skipped (refer to `def sync_projects(client, settings, state, issues, counts)` in `inventory.py`).
 - Project domains (`def fetch_project_domains_page(client, project_id, cursor)`), team domains (`def fetch_domains_page(client, cursor)`) and deployments (`def fetch_deployments_page(client, since, until, project_id)`) are requested 100 at a time. `pagination.next` is a time in milliseconds that goes into `until`. Deployments return at most 100 rows whatever limit is asked for.
 - These four lists send `pagination.next` on every full page, including the last one, and end with a page that carries none. A full page without `next`, a `pagination` value that is not an object, a `next` that is not a number, text or null, or the same cursor twice fails the sync. None of them is read as the end of a list, because the rows after it would then be marked deleted.
-- Events (`def fetch_events_page(client, since, until, project_id, limit)`) send no pagination object. They are requested 100 at a time, newest first, with `since` and `until` as ISO 8601 text, which the endpoint requires. Each next page is requested with `until` one millisecond after the oldest event of the page before, so events that share that millisecond are read again and the ones already written are skipped by ID (refer to `def sync_events(client, settings, state, issues, counts)` in `history.py`). A full page whose events all share one millisecond is read again with a limit of 1,000, and fails the sync if that page is full too. The list ends with a page shorter than the limit.
-- Billing charges (`def fetch_billing_charges(client, start, end)`) come back as JSON Lines for a range of whole days, one request per day (refer to `def sync_billing(client, settings, state, now, issues, counts)` in `billing.py`).
+- Events (`def fetch_events_page(client, since, until, project_id, limit)`) send no pagination object. They are requested 100 at a time, newest first, with `since` and `until` as ISO 8601 text, which the endpoint requires. Each next page is requested with `until` one millisecond after the oldest event of the page before, so events that share that millisecond are read again and the ones already written are skipped by ID (refer to `def sync_events(client, settings, state, now_ms, issues, counts)` in `history.py`). A full page whose events all share one millisecond is read again with a limit of 1,000, and fails the sync if that page is full too. The list ends with a page shorter than the limit.
+- Billing charges (`def fetch_billing_charges(client, start, end)`) come back as JSON Lines for a range of whole days, one request per day. Each row is written as it arrives, so a day of charges is never held in memory (refer to `def sync_billing(client, settings, state, now, issues, counts)` in `billing.py`).
 
 The project list and the team domain list are checkpointed after every page with the position of the next one, so a sync that stops midway continues from that page. A list that continued from a saved page writes rows and marks none deleted, because its pages come from two syncs; the next sync that reads the whole list does. If the API refuses a saved position with HTTP 400, 404, 410 or 422, the list is read again from its first page.
 
-Deployments and events are read in windows (refer to `def sync_deployments(client, settings, state, now_ms, issues, counts)` in `history.py`). The position of a window is checkpointed after every page, and the newest creation time a window reached is saved only after its last page, so a sync that stops midway continues from the next page of the same window. The first deployment window starts `deployment_history_days` back and each later one `deployment_lookback_hours` before the newest deployment already synced. The first event window reads every event the API returns; each later one starts at the newest event already synced. With `project_ids`, each listed project has its own window.
+Deployments and events are read in windows (refer to `def sync_deployments(client, settings, state, now_ms, issues, counts)` in `history.py`). The position of a window is checkpointed after every page, and the newest creation time a window reached is saved only after its last page, never later than the time the sync started, so a sync that stops midway continues from the next page of the same window. The first deployment window starts `deployment_history_days` back and each later one `deployment_lookback_hours` before the newest deployment already synced. The first event window reads every event the API returns; each later one starts at the newest event already synced. With `project_ids`, each listed project has its own window.
 
-Billing days start at midnight in Los Angeles, 07:00 or 08:00 UTC depending on daylight saving time, and the connector counts them in that time zone. The first sync starts `billing_history_days` before today. Each later sync starts `billing_lookback_days` before today, or earlier when the last sync stopped before then. Every sync reads through two days after today, because the API already returns rows dated then. The day just read is saved after each request.
+Billing days start at midnight in Los Angeles, 07:00 or 08:00 UTC depending on daylight saving time, and the connector counts them in that time zone. The first sync starts `billing_history_days` before today. Each later sync starts `billing_lookback_days` before today, or earlier when the last sync stopped before then, but never more than 365 days back, the year the endpoint answers. Every sync reads through two days after today, because the API already returns rows dated then. The day just read is saved after each request.
 
 ## Data handling
 
 - Timestamps are normalized to UTC. Vercel sends most times as Unix milliseconds; billing times arrive as ISO 8601 text.
 - Field names become snake_case columns. A deployment's `readyState` becomes `ready_state`, a project's `link.type`, `link.repoId` and `link.productionBranch` become `git_provider`, `git_repo_id` and `git_production_branch`, and a deployment's commit SHA, ref and repository come from whichever Git provider's fields its `meta` holds.
 - Every FOCUS cost and quantity is written as a DOUBLE. The API sends a whole number on some rows and a fraction on others in the same field.
-- A billing charge has no ID in the API. `charge_id` is the SHA-256 of `SubAccountId`, `ChargePeriodStart`, `SkuId`, `SkuPriceId`, `RegionId`, `Tags.ProjectId` and `ChargeCategory`, with a null part written as an empty field. `RegionId` and `Tags.ProjectId` can be null (subscription purchases carry no project), which a primary key column cannot hold. The parts are also written as their own columns.
+- A billing charge has no ID in the API. `charge_id` is the SHA-256 of `SubAccountId`, `ChargePeriodStart`, `SkuId`, `SkuPriceId`, `RegionId`, `Tags.ProjectId`, `ChargeCategory` and `ChargeClass`, with a null part written as an empty field. `ChargeClass` keeps a correction apart from the charge it corrects. `RegionId` and `Tags.ProjectId` can be null (subscription purchases carry no project), which a primary key column cannot hold. The parts are also written as their own columns.
 - `BillingAccountName`, `SubAccountName` and `Tags.ProjectName` are not written: they repeat `team.name` and `project.name`.
 - A row is marked deleted (`_fivetran_deleted`) when a complete list no longer holds it: a project, a cron job (a project's definition removed, or its path or schedule changed), a project domain or a team domain. When a project disappears, its cron jobs and domains are marked deleted with it. Deployments, events and billing charges are never deleted.
 - A billing charge read again overwrites its row. Vercel does not document whether a past day's charges change; a row that disappears from a day read again is not deleted.
@@ -133,50 +133,57 @@ Billing days start at midnight in Los Angeles, 07:00 or 08:00 UTC depending on d
 with daily_cost as (
   select
     project_id,
-    cast(charge_period_start as date) as charge_date,
+    charge_period_start,
+    charge_period_end,
     sum(billed_cost) as billed_cost
   from billing_charge
   where project_id is not null
-  group by project_id, cast(charge_period_start as date)
+  group by project_id, charge_period_start, charge_period_end
 ),
 
 daily_deployments as (
   select
-    project_id,
-    cast(created_at as date) as deploy_date,
-    count(*) as deployments,
-    count(case when ready_state = 'ERROR' then 1 end) as failed_deployments
-  from deployment
-  group by project_id, cast(created_at as date)
+    c.project_id,
+    c.charge_period_start,
+    count(d.id) as deployments,
+    count(case when d.ready_state = 'ERROR' then 1 end) as failed_deployments
+  from daily_cost as c
+  left join deployment as d
+    on d.project_id = c.project_id
+    and d.created_at >= c.charge_period_start
+    and d.created_at < c.charge_period_end
+  group by c.project_id, c.charge_period_start
 )
 
 select
   p.name as project_name,
-  c.charge_date,
+  c.charge_period_start,
   c.billed_cost,
-  coalesce(d.deployments, 0) as deployments,
-  coalesce(d.failed_deployments, 0) as failed_deployments
+  d.deployments,
+  d.failed_deployments
 from daily_cost as c
 inner join project as p
   on p.id = c.project_id
-left join daily_deployments as d
+inner join daily_deployments as d
   on d.project_id = c.project_id
-  and d.deploy_date = c.charge_date
-order by c.charge_date, project_name
+  and d.charge_period_start = c.charge_period_start
+order by c.charge_period_start, project_name
 ```
 
-`charge_period_start` is the UTC time of a Los Angeles midnight, so its UTC date is the billing day.
+Deployments are matched to a billing day by time, between its `charge_period_start` and `charge_period_end`, because a billing day runs from midnight to midnight in Los Angeles, not in UTC.
 
 ## Error handling
 
 Refer to `def get_with_retry(client, path, params, label, **options)` and `def classify_error(response, label, attempts)` in `vercel_client.py`:
 
 - HTTP 429, 500, 502, 503 and 504 responses, connection errors and timeouts are attempted up to five times. The wait honours a `Retry-After` header in seconds; a 429 without one waits until `X-RateLimit-Reset`; otherwise the wait doubles from 2 seconds. No wait exceeds 120 seconds. Requests are paced at 0.2 seconds apart, and 1 second apart on the events and billing endpoints, which allowed 60 requests per minute in testing.
+- A billing stream that drops while it is being read is requested again from the start of its day, up to five times. Rows already written are written again with the same key.
 - Error messages carry the HTTP status and Vercel's `error.code`, never the response body, which can repeat request values.
 - Any other status, a body that is not a JSON object, a list of the wrong shape, or a billing line that is not a JSON object fails the sync. No failed or malformed response is read as an empty list, because an empty list would mark rows deleted.
 - A 403 from the team or team domains endpoint, and a 403 or 404 from the billing endpoint, fail the sync with a message that the token must be scoped to the whole team. A billing 404 is never read as a day without charges. Billing is read last, so the other tables are synced first.
 - A project deleted between the project list and its domain list answers HTTP 404. Its domains are skipped for that sync and the count is reported with `op.warning`; the next sync that reads the whole project list marks its rows deleted, including any domain written before the 404. A 404 without the API's error object fails the sync.
-- A record without its ID, or a deployment or event without a creation time, fails the sync instead of being skipped (refer to `class RecordLayoutError` in `transforms.py`).
+- A record without its ID, or a deployment or event without a creation time in the calendar, fails the sync instead of being skipped (refer to `class RecordLayoutError` in `transforms.py`).
+- A cron definition without a path or schedule is skipped and counted in an `op.warning`, and none of that project's cron jobs is marked deleted on that sync, because the skipped one may be a saved one.
 - A value of an unexpected type is written as null, and the number of such values is reported with `op.warning` at each checkpoint (refer to `def report_issues(issues)` in `sync_state.py`).
 - When a sync fails, the state is checkpointed before the error is raised. Every row key the sync wrote is in that state, so a row written and then deleted in Vercel before the next complete sync is still marked deleted.
 
@@ -214,7 +221,7 @@ One row per project, from `GET /v10/projects`. Primary key: `id`.
 | `live` | BOOLEAN | Whether the project is live | No |
 | `paused` | BOOLEAN | Whether the project is paused | No |
 | `git_provider` | STRING | Git provider of the connected repository, such as `github` | No |
-| `git_repo_id` | LONG | ID of the connected repository at the Git provider | No |
+| `git_repo_id` | STRING | ID of the connected repository at the Git provider: a number for GitHub and GitLab, a UUID for Bitbucket | No |
 | `git_production_branch` | STRING | Branch that deploys to production | No |
 | `crons_deployment_id` | STRING | Deployment whose cron definitions are active | No |
 | `crons_enabled_at` | UTC_DATETIME | When cron jobs were enabled | No |

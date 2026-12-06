@@ -82,7 +82,7 @@ TABLE_CONFIG = {
             "live": "BOOLEAN",
             "paused": "BOOLEAN",
             "git_provider": "STRING",
-            "git_repo_id": "LONG",
+            "git_repo_id": "STRING",
             "git_production_branch": "STRING",
             "crons_deployment_id": "STRING",
             "crons_enabled_at": "UTC_DATETIME",

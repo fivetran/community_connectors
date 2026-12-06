@@ -47,8 +47,9 @@ __WHOLE_NUMBER_PATTERN = re.compile(r"-?[0-9]+\Z")
 __MIN_LONG = -(2**63)
 __MAX_LONG = 2**63 - 1
 __MILLISECONDS_PER_SECOND = 1000
-# The fields that together identify one billing charge. Vercel documents no key for a charge row; these were unique
-# across every row of a 45-day read, and RegionId and Tags.ProjectId can be null.
+# The fields that together identify one billing charge. Vercel documents no key for a charge row; the first seven
+# were unique across every row of a 45-day read, and RegionId and Tags.ProjectId can be null. ChargeClass keeps a
+# FOCUS correction row apart from the charge it corrects.
 __CHARGE_KEY_FIELDS = (
     "SubAccountId",
     "ChargePeriodStart",
@@ -57,6 +58,7 @@ __CHARGE_KEY_FIELDS = (
     "RegionId",
     "ProjectId",
     "ChargeCategory",
+    "ChargeClass",
 )
 # Separates the key parts before hashing; it cannot occur in any of them
 __CHARGE_KEY_SEPARATOR = "\x1f"
@@ -77,13 +79,14 @@ class RowIssues:
 
     def __init__(self):
         """Start every count at zero."""
-        self.unusable_values = 0
-        self.projects_not_found = 0
+        self.clear()
 
     def clear(self):
         """Reset every count after it has been reported."""
         self.unusable_values = 0
         self.projects_not_found = 0
+        self.cron_definitions_skipped = 0
+        self.projects_not_listed = 0
 
 
 def _count(issues):
@@ -190,6 +193,42 @@ def as_str(value, issues=None):
         return value
     _count(issues)
     return None
+
+
+def as_id_text(value, issues=None):
+    """
+    Read an id that a source sends as a number for some records and as text for others, such as a repository
+    id (a number for GitHub and GitLab, a UUID for Bitbucket).
+
+    Args:
+        value: the API value
+        issues: counts of values the sync could not use
+
+    Returns:
+        The id as text, or None when the value is missing or is neither a whole number nor text
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    number = as_int(value, issues)
+    return None if number is None else str(number)
+
+
+def project_id_of(raw: dict) -> str:
+    """
+    Read a project's id without building its row.
+
+    Args:
+        raw: a project from /v10/projects
+
+    Returns:
+        The id
+
+    Raises:
+        RecordLayoutError: if the id is missing, empty or not a string
+    """
+    return _require_id(raw, "id", "a project")
 
 
 def _format(moment: datetime) -> str:
@@ -368,7 +407,7 @@ def build_project_row(raw: dict, issues=None) -> dict:
             "live": as_bool(raw.get("live"), issues),
             "paused": as_bool(raw.get("paused"), issues),
             "git_provider": as_str(link.get("type"), issues),
-            "git_repo_id": as_int(link.get("repoId"), issues),
+            "git_repo_id": as_id_text(link.get("repoId"), issues),
             "git_production_branch": as_str(link.get("productionBranch"), issues),
             "crons_deployment_id": as_str(crons.get("deploymentId"), issues),
             "crons_enabled_at": ms_timestamp(crons.get("enabledAt"), issues),
@@ -380,7 +419,7 @@ def build_project_row(raw: dict, issues=None) -> dict:
     )
 
 
-def build_cron_job_rows(raw_project: dict, issues=None) -> list:
+def build_cron_job_rows(raw_project: dict, issues=None) -> tuple:
     """
     Build the cron job rows of one project from its crons.definitions. A definition has no id of its own, so a
     row is keyed by the project, the path and the schedule.
@@ -390,26 +429,27 @@ def build_cron_job_rows(raw_project: dict, issues=None) -> list:
         issues: counts of values the sync could not use
 
     Returns:
-        One row per definition, without duplicates
+        (one row per definition without duplicates, the number of definitions skipped because they have no
+        path or schedule)
 
     Raises:
-        RecordLayoutError: if a definition has no path or schedule, or the definitions are not a list
+        RecordLayoutError: if the definitions are not a list
     """
     project_id = _require_id(raw_project, "id", "a project")
     definitions = _mapping(raw_project.get("crons")).get("definitions")
     if definitions is None:
-        return []
+        return [], 0
     if not isinstance(definitions, list):
         raise RecordLayoutError(f"Project {project_id} has cron definitions that are not a list")
     rows = {}
+    skipped = 0
     for definition in definitions:
         definition = _mapping(definition)
         path = definition.get("path")
         schedule = definition.get("schedule")
         if not isinstance(path, str) or not isinstance(schedule, str) or not path or not schedule:
-            raise RecordLayoutError(
-                f"Project {project_id} has a cron definition without a path or schedule"
-            )
+            skipped += 1
+            continue
         rows[(path, schedule)] = _complete(
             PROJECT_CRON_JOB_TABLE,
             {
@@ -419,7 +459,7 @@ def build_cron_job_rows(raw_project: dict, issues=None) -> list:
                 "host": as_str(definition.get("host"), issues),
             },
         )
-    return list(rows.values())
+    return list(rows.values()), skipped
 
 
 def build_project_domain_row(raw: dict, project_id: str, issues=None) -> dict:

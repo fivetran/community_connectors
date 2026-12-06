@@ -16,11 +16,8 @@ from datetime import datetime, timezone
 # The paced, retrying client for the Vercel REST API
 import vercel_client
 
-# For supporting Data operations like upsert(), update(), delete() and checkpoint()
-from fivetran_connector_sdk import Operations as op
-
 # The state keys and the checkpoint
-from sync_state import DEPLOYMENTS_STATE, EVENTS_STATE, save_state
+from sync_state import DEPLOYMENTS_STATE, EVENTS_STATE, save_state, upsert_row
 
 # Destination table names
 from vercel_tables import DEPLOYMENT_TABLE, EVENT_TABLE
@@ -36,6 +33,8 @@ from transforms import (
 
 __MILLISECONDS_PER_HOUR = 3_600_000
 __MILLISECONDS_PER_DAY = 86_400_000
+# The last millisecond of the year 9999, the latest time a datetime holds
+__MAX_MILLISECONDS = 253_402_300_799_999
 # The scope key of a window that covers every project of the team
 ALL_PROJECTS = "*"
 
@@ -100,25 +99,9 @@ def _created(raw: dict, field: str, what: str) -> int:
         RecordLayoutError: if the time is missing or not a whole number, because paging past it is impossible
     """
     value = as_int(raw.get(field))
-    if value is None:
+    if value is None or not 0 <= value <= __MAX_MILLISECONDS:
         raise RecordLayoutError(f"The API returned {what} without a usable {field}")
     return value
-
-
-def _upsert(table: str, row: dict, counts: dict):
-    """
-    Upsert one row and count it.
-
-    Args:
-        table: the destination table
-        row: the row
-        counts: rows written per table, updated in place
-    """
-    # The 'upsert' operation is used to insert or update data in the destination table.
-    # The first argument is the name of the destination table.
-    # The second argument is a dictionary containing the record to be upserted.
-    op.upsert(table=table, data=row)
-    counts[table] = counts.get(table, 0) + 1
 
 
 def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: RowIssues, counts):
@@ -138,7 +121,7 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
         window = entry.get("window")
         if not isinstance(window, dict) or not isinstance(window.get("since"), int):
             newest = entry.get("newest")
-            if isinstance(newest, int):
+            if isinstance(newest, int) and newest > 0:
                 since = newest - settings["deployment_lookback_hours"] * __MILLISECONDS_PER_HOUR
             else:
                 since = now_ms - settings["deployment_history_days"] * __MILLISECONDS_PER_DAY
@@ -151,10 +134,16 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                 client, window["since"], window["until"], project_id
             )
             for raw in rows:
-                window["newest"] = max(window["newest"], _created(raw, "created", "a deployment"))
-                _upsert(DEPLOYMENT_TABLE, build_deployment_row(raw, issues), counts)
+                # A creation time after the sync started never becomes the saved position, so one bad
+                # value cannot stop later deployments from being read
+                created_at = min(_created(raw, "created", "a deployment"), now_ms)
+                window["newest"] = max(window["newest"], created_at)
+                upsert_row(DEPLOYMENT_TABLE, build_deployment_row(raw, issues), counts)
             if next_until is None:
-                entry["newest"] = window["newest"]
+                # A window that found no deployment leaves the position unset, so the next sync reads
+                # deployment_history_days back again instead of from the start of Unix time
+                if window["newest"]:
+                    entry["newest"] = window["newest"]
                 entry.pop("window")
                 save_state(state, issues)
                 break
@@ -162,7 +151,7 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
             save_state(state, issues)
 
 
-def sync_events(client, settings: dict, state: dict, issues: RowIssues, counts):
+def sync_events(client, settings: dict, state: dict, now_ms: int, issues: RowIssues, counts):
     """
     Read every scope's event window and write the events in it.
 
@@ -174,6 +163,7 @@ def sync_events(client, settings: dict, state: dict, issues: RowIssues, counts):
         client: the paced session
         settings: the parsed configuration
         state: the sync state, checkpointed after every page
+        now_ms: the time the sync started, in Unix milliseconds
         issues: counts of values the sync could not use
         counts: rows written per table, updated in place
 
@@ -186,10 +176,12 @@ def sync_events(client, settings: dict, state: dict, issues: RowIssues, counts):
         if not isinstance(window, dict) or not isinstance(window.get("boundary_ids"), list):
             newest = entry.get("newest")
             window = {
-                "since": iso_milliseconds(newest) if isinstance(newest, int) else None,
+                "since": (
+                    iso_milliseconds(newest) if isinstance(newest, int) and newest > 0 else None
+                ),
                 "until": None,
                 "boundary_ids": [],
-                "newest": newest if isinstance(newest, int) else 0,
+                "newest": newest if isinstance(newest, int) and newest > 0 else 0,
             }
             entry["window"] = window
         project_id = None if scope == ALL_PROJECTS else scope
@@ -211,16 +203,17 @@ def sync_events(client, settings: dict, state: dict, issues: RowIssues, counts):
                 limit = vercel_client.EVENT_MAX_PAGE_SIZE
                 continue
             for raw, created_at in zip(rows, created):
-                window["newest"] = max(window["newest"], created_at)
+                window["newest"] = max(window["newest"], min(created_at, now_ms))
                 if raw.get("id") in window["boundary_ids"]:
                     continue
-                _upsert(
+                upsert_row(
                     EVENT_TABLE,
                     build_event_row(raw, settings["include_event_text"], issues),
                     counts,
                 )
             if not full:
-                entry["newest"] = window["newest"]
+                if window["newest"]:
+                    entry["newest"] = window["newest"]
                 entry.pop("window")
                 save_state(state, issues)
                 break

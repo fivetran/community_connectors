@@ -562,9 +562,13 @@ def fetch_events_page(
     return rows_from_body(body, "events", label)
 
 
-def fetch_billing_charges(client: VercelClient, start: str, end: str) -> list:
+def fetch_billing_charges(client: VercelClient, start: str, end: str):
     """
-    Fetch the billing charges of a range of whole days. The range includes start and excludes end.
+    Fetch the billing charges of a range of whole days, one row at a time as the stream arrives. The range
+    includes start and excludes end.
+
+    A connection that drops while the stream is being read is retried from the start of the range, so a row
+    can be yielded twice; each row's key is stable, so writing it again changes nothing.
 
     Args:
         client: the paced session
@@ -572,61 +576,75 @@ def fetch_billing_charges(client: VercelClient, start: str, end: str) -> list:
         end: the day after the last, YYYY-MM-DD; never equal to start, which the API refuses
 
     Returns:
-        The FOCUS rows
+        A generator of FOCUS rows. The request is sent when the first row is asked for.
 
     Raises:
         VercelAccessError: if the token cannot read billing. A 404 here means no access, never "no charges"
-        VercelApiError: if a line of the stream is not a JSON object
+        VercelApiError: if a line of the stream is not a JSON object, or the stream keeps failing
     """
     label = f"billing charges {start} to {end}"
-    try:
-        response = get_with_retry(
-            client,
-            "/v1/billing/charges",
-            {"from": start, "to": end},
-            label,
-            delay_seconds=__SLOW_REQUEST_DELAY_SECONDS,
-            timeout=__BILLING_TIMEOUT_SECONDS,
-            stream=True,
-            accept="application/jsonl",
-        )
-    except VercelApiError as e:
-        if e.status_code in (403, 404):
-            raise _access_error(e, "billing charges") from e
-        raise
-    rows = []
-    try:
-        for line in response.iter_lines(decode_unicode=False):
-            if not line or not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except ValueError as e:
-                raise VercelApiError(f"{label}: a line of the response is not JSON") from e
-            if not isinstance(row, dict):
-                raise VercelApiError(f"{label}: a line of the response is not a JSON object")
-            rows.append(row)
-    except requests.exceptions.RequestException as e:
-        raise VercelApiError(f"{label}: the stream failed ({type(e).__name__})") from e
-    finally:
-        response.close()
-    return rows
+    for attempt in range(__MAX_RETRIES):
+        try:
+            response = get_with_retry(
+                client,
+                "/v1/billing/charges",
+                {"from": start, "to": end},
+                label,
+                delay_seconds=__SLOW_REQUEST_DELAY_SECONDS,
+                timeout=__BILLING_TIMEOUT_SECONDS,
+                stream=True,
+                accept="application/jsonl",
+            )
+        except VercelApiError as e:
+            # Billing answers 404 with its error object to a token that cannot read it; a 404 from anything
+            # else proves nothing about the token
+            if e.status_code == 403 or isinstance(e, VercelNotFoundError):
+                raise _access_error(e, "billing charges", billing=True) from e
+            raise
+        try:
+            for line in response.iter_lines(decode_unicode=False):
+                if not line or not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError as e:
+                    raise VercelApiError(f"{label}: a line of the response is not JSON") from e
+                if not isinstance(row, dict):
+                    raise VercelApiError(f"{label}: a line of the response is not a JSON object")
+                yield row
+            return
+        except __RETRYABLE_REQUEST_ERRORS as e:
+            if attempt == __MAX_RETRIES - 1:
+                raise VercelApiError(
+                    f"{label}: the stream failed ({type(e).__name__}) after {__MAX_RETRIES} attempts"
+                ) from e
+            wait_seconds = __BASE_DELAY_SECONDS * (2**attempt)
+            log.warning(
+                f"{label}: the stream failed ({type(e).__name__}), retrying in {wait_seconds}s"
+            )
+            time.sleep(wait_seconds)
+        except requests.exceptions.RequestException as e:
+            raise VercelApiError(f"{label}: the stream failed ({type(e).__name__})") from e
+        finally:
+            response.close()
 
 
-def _access_error(error: VercelApiError, what: str) -> VercelAccessError:
+def _access_error(error: VercelApiError, what: str, billing: bool = False) -> VercelAccessError:
     """
     Turn a refusal of a team-wide endpoint into the error that names the token scope.
 
     Args:
         error: the error the request raised
         what: the data that could not be read
+        billing: whether the endpoint is billing, which also needs a role that can view billing
 
     Returns:
         VercelAccessError with the original status
     """
+    role = ", with a role that can view billing" if billing else ""
     access = VercelAccessError(
         f"The token cannot read {what} ({error}). Create a token scoped to the whole team, not to one "
-        "project, with a role that can view billing."
+        f"project{role}."
     )
     access.status_code = error.status_code
     return access

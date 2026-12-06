@@ -364,8 +364,9 @@ def update(configuration: dict, state: dict):
         save_state(state, issues)
         sync_domains(client, state, issues, counts)
         save_state(state, issues)
-        sync_deployments(client, settings, state, int(now.timestamp() * 1000), issues, counts)
-        sync_events(client, settings, state, issues, counts)
+        now_ms = int(now.timestamp() * 1000)
+        sync_deployments(client, settings, state, now_ms, issues, counts)
+        sync_events(client, settings, state, now_ms, issues, counts)
         sync_billing(client, settings, state, now, issues, counts)
     except (vercel_client.VercelApiError, transforms.RecordLayoutError):
         # Every row written before the failure is in the saved delete-tracking keys, so this checkpoint keeps
@@ -401,16 +402,46 @@ def verify_api_access(configuration: dict):
         read_team(client, settings)
         vercel_client.fetch_domains_page(client)
         today = billing_today(get_current_time())
-        vercel_client.fetch_billing_charges(
-            client, today.isoformat(), (today + timedelta(days=1)).isoformat()
+        # The rows arrive as they are read, so asking for the first one sends the request
+        next(
+            vercel_client.fetch_billing_charges(
+                client, today.isoformat(), (today + timedelta(days=1)).isoformat()
+            ),
+            None,
         )
-        if not settings["project_ids"]:
+        if settings["project_ids"]:
+            missing = missing_projects(client, settings["project_ids"])
+            if missing:
+                return test.failure(
+                    f"The team has no project with ID {', '.join(missing)}. Project IDs are case-sensitive."
+                )
+        else:
             vercel_client.fetch_events_page(client)
-    except vercel_client.VercelApiError as e:
+    except (vercel_client.VercelApiError, transforms.RecordLayoutError) as e:
         return test.failure(f"The Vercel API could not be read: {e}")
     finally:
         client.close()
     return test.success()
+
+
+def missing_projects(client, project_ids: list) -> list:
+    """
+    Read the whole project list and find the configured project ids it does not hold.
+
+    Args:
+        client: the paced session
+        project_ids: the configured project ids
+
+    Returns:
+        The configured ids the team does not list, in the order given
+    """
+    listed = set()
+    cursor = None
+    while True:
+        rows, cursor = vercel_client.fetch_projects_page(client, cursor)
+        listed.update(transforms.project_id_of(raw) for raw in rows)
+        if cursor is None:
+            return [project_id for project_id in project_ids if project_id not in listed]
 
 
 def configuration_form() -> ConfigurationForm:
