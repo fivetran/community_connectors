@@ -450,6 +450,26 @@ def fetch_team(client: VercelClient, team_id: str) -> dict:
     return get_json(client, f"/v2/teams/{quote(team_id, safe=__PATH_SAFE_CHARACTERS)}", {}, label)
 
 
+def fetch_project(client: VercelClient, project_id: str) -> dict:
+    """
+    Fetch one project.
+
+    Args:
+        client: the paced session
+        project_id: the project id
+
+    Returns:
+        The project
+
+    Raises:
+        VercelNotFoundError: if the team does not have the project
+    """
+    label = f"project {project_id}"
+    return get_json(
+        client, f"/v9/projects/{quote(project_id, safe=__PATH_SAFE_CHARACTERS)}", {}, label
+    )
+
+
 def fetch_projects_page(client: VercelClient, cursor=None) -> tuple:
     """
     Fetch one page of the team's projects.

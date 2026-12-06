@@ -315,15 +315,20 @@ def _read_list(client, state, table, list_filter, fetch_page, id_of, handle_row,
     listed_set = set(listed)
     cursor = progress.get("cursor")
     resumed = cursor is not None
+    # Only the cursor saved by an earlier sync may be refused and restart the list; a cursor this sync
+    # received from the API is not, so a refusal of it fails the sync
+    cursor_is_saved = resumed
     # A page repeats records already read (the last project of the page before, or the records of the edge's
     # millisecond), so a record this sync has handled is skipped. Kept for this run only: a list that resumes
     # writes the records its first page repeats again.
     handled = set()
     while True:
-        rows, next_cursor, refused = _fetch_page(fetch_page, cursor, resumed, table)
+        rows, next_cursor, refused = _fetch_page(fetch_page, cursor, cursor_is_saved, table)
         if refused:
             listed, listed_set, cursor, resumed, handled = [], set(), None, False, set()
+            cursor_is_saved = False
             continue
+        cursor_is_saved = False
         for raw in rows:
             record_id = id_of(raw)
             if record_id in handled:
@@ -384,9 +389,15 @@ def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts
     if not complete:
         return
     issues.projects_not_listed += sum(1 for project_id in selected if project_id not in listed)
+    listed_ids = set(listed)
     for project_id in list(known):
-        if project_id not in listed:
-            forget_project(project_id, state, counts, mark_deleted=True)
+        if project_id not in listed_ids:
+            # A project updated while the list was read can move onto a page already read, so the list
+            # alone does not prove it is gone; only the project's own 404 does
+            try:
+                vercel_client.fetch_project(client, project_id)
+            except vercel_client.VercelNotFoundError:
+                forget_project(project_id, state, counts, mark_deleted=True)
         elif selected and project_id not in selected:
             forget_project(project_id, state, counts, mark_deleted=False)
 
