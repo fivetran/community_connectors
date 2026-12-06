@@ -218,6 +218,22 @@ def as_id_text(value, issues=None):
     return None if number is None else str(number)
 
 
+def domain_id_of(raw: dict) -> str:
+    """
+    Read a team domain's id without building its row.
+
+    Args:
+        raw: a domain from /v5/domains
+
+    Returns:
+        The id
+
+    Raises:
+        RecordLayoutError: if the id is missing, empty or not a string
+    """
+    return _require_id(raw, "id", "a domain")
+
+
 def project_id_of(raw: dict) -> str:
     """
     Read a project's id without building its row.

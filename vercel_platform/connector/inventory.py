@@ -35,6 +35,7 @@ from transforms import (
     build_project_domain_row,
     build_project_row,
     build_team_row,
+    domain_id_of,
     project_id_of,
 )
 
@@ -292,7 +293,7 @@ def _fetch_page(fetch_page, cursor, resumed: bool, label: str) -> tuple:
     return rows, next_cursor, False
 
 
-def _read_list(client, state, table, list_filter, fetch_page, handle_row, issues):
+def _read_list(client, state, table, list_filter, fetch_page, id_of, handle_row, issues):
     """
     Read every page of a list, checkpointing the page position after each page.
 
@@ -302,7 +303,8 @@ def _read_list(client, state, table, list_filter, fetch_page, handle_row, issues
         table: the list's destination table, which names its saved progress
         list_filter: what the read selects
         fetch_page: a function that takes a cursor and returns (rows, next cursor)
-        handle_row: a function that takes one raw record and returns its id, writing whatever it selects
+        id_of: a function that reads a raw record's id, raising RecordLayoutError when it has none
+        handle_row: a function that takes one raw record and its id and writes whatever it selects
         issues: counts of values the sync could not use
 
     Returns:
@@ -310,17 +312,28 @@ def _read_list(client, state, table, list_filter, fetch_page, handle_row, issues
     """
     progress = _saved_progress(state, table, list_filter)
     listed = list(progress.get("listed") or [])
+    listed_set = set(listed)
     cursor = progress.get("cursor")
     resumed = cursor is not None
+    # A page can repeat only rows of the page before it (the last project, or the records of the edge's
+    # millisecond), so those are skipped. Kept for this run only: a list that resumes writes them again.
+    previous_page = set()
     while True:
         rows, next_cursor, refused = _fetch_page(fetch_page, cursor, resumed, table)
         if refused:
-            listed, cursor, resumed = [], None, False
+            listed, listed_set, cursor, resumed, previous_page = [], set(), None, False, set()
             continue
+        this_page = set()
         for raw in rows:
-            record_id = handle_row(raw, listed)
-            if record_id is not None:
+            record_id = id_of(raw)
+            this_page.add(record_id)
+            if record_id in previous_page:
+                continue
+            handle_row(raw, record_id)
+            if record_id not in listed_set:
                 listed.append(record_id)
+                listed_set.add(record_id)
+        previous_page = this_page
         if next_cursor is None:
             break
         cursor = next_cursor
@@ -339,8 +352,8 @@ def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts
     Read the team's project list and write each selected project with its cron jobs and domains. After a
     complete list, mark deleted the projects the team no longer has.
 
-    Each next page of the project list starts with the last project of the page before it, so a project already
-    listed is skipped.
+    Each next page of the project list starts with the last project of the page before it, so a project from the
+    page before is skipped.
 
     Args:
         client: the paced session
@@ -352,16 +365,12 @@ def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts
     selected = settings["project_ids"]
     known = known_keys(state, PROJECT_TABLE)
 
-    def handle_project(raw, listed):
-        project_id = project_id_of(raw)
-        if project_id in listed:
-            return None
+    def handle_project(raw, project_id):
         if not selected or project_id in selected:
             upsert_row(PROJECT_TABLE, build_project_row(raw, issues), counts)
             _remember(known, project_id)
             sync_cron_jobs(raw, project_id, state, issues, counts)
             sync_project_domains(client, project_id, state, issues, counts)
-        return project_id
 
     listed, complete = _read_list(
         client,
@@ -369,6 +378,7 @@ def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts
         PROJECT_TABLE,
         ",".join(sorted(selected)),
         lambda cursor: vercel_client.fetch_projects_page(client, cursor),
+        project_id_of,
         handle_project,
         issues,
     )
@@ -395,15 +405,9 @@ def sync_domains(client, state: dict, issues: RowIssues, counts: dict):
     """
     known = known_keys(state, DOMAIN_TABLE)
 
-    def handle_domain(raw, listed):
-        # The page after a page edge starts with the domains of the edge's millisecond again; they are
-        # skipped before their row is built, so a bad value is counted once
-        if isinstance(raw.get("id"), str) and raw["id"] in listed:
-            return None
-        row = build_domain_row(raw, issues)
-        upsert_row(DOMAIN_TABLE, row, counts)
-        _remember(known, row["id"])
-        return row["id"]
+    def handle_domain(raw, domain_id):
+        upsert_row(DOMAIN_TABLE, build_domain_row(raw, issues), counts)
+        _remember(known, domain_id)
 
     listed, complete = _read_list(
         client,
@@ -411,6 +415,7 @@ def sync_domains(client, state: dict, issues: RowIssues, counts: dict):
         DOMAIN_TABLE,
         "",
         lambda cursor: vercel_client.fetch_domains_page(client, cursor),
+        domain_id_of,
         handle_domain,
         issues,
     )
