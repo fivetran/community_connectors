@@ -17,6 +17,9 @@ import json
 # For validating team and project ids
 import re
 
+# For closing the billing stream the setup test opens
+from contextlib import closing
+
 # For the current time in UTC
 from datetime import datetime, timedelta, timezone
 
@@ -33,7 +36,7 @@ from fivetran_connector_sdk import Logging as log
 import vercel_client
 
 # Billing charges, one day at a time
-from billing import billing_today, sync_billing
+from billing import OLDEST_DAY, billing_today, sync_billing
 
 # Deployments and events, newest first
 from history import sync_deployments, sync_events
@@ -67,8 +70,8 @@ __MAX_DEPLOYMENT_HISTORY_DAYS = 3650
 __DEFAULT_DEPLOYMENT_LOOKBACK_HOURS = 24
 __MAX_DEPLOYMENT_LOOKBACK_HOURS = 720
 __DEFAULT_BILLING_HISTORY_DAYS = 90
-# The billing endpoint answers one year at most, and keeps no older charges
-__MAX_BILLING_HISTORY_DAYS = 365
+# The billing endpoint answers one year at most
+__MAX_BILLING_HISTORY_DAYS = OLDEST_DAY
 __DEFAULT_BILLING_LOOKBACK_DAYS = 7
 __MAX_BILLING_LOOKBACK_DAYS = 60
 
@@ -402,46 +405,21 @@ def verify_api_access(configuration: dict):
         read_team(client, settings)
         vercel_client.fetch_domains_page(client)
         today = billing_today(get_current_time())
-        # The rows arrive as they are read, so asking for the first one sends the request
-        next(
+        # The rows arrive as they are read, so asking for the first one sends the request; closing the
+        # generator closes the stream
+        with closing(
             vercel_client.fetch_billing_charges(
                 client, today.isoformat(), (today + timedelta(days=1)).isoformat()
-            ),
-            None,
-        )
-        if settings["project_ids"]:
-            missing = missing_projects(client, settings["project_ids"])
-            if missing:
-                return test.failure(
-                    f"The team has no project with ID {', '.join(missing)}. Project IDs are case-sensitive."
-                )
-        else:
+            )
+        ) as rows:
+            next(rows, None)
+        if not settings["project_ids"]:
             vercel_client.fetch_events_page(client)
-    except (vercel_client.VercelApiError, transforms.RecordLayoutError) as e:
+    except vercel_client.VercelApiError as e:
         return test.failure(f"The Vercel API could not be read: {e}")
     finally:
         client.close()
     return test.success()
-
-
-def missing_projects(client, project_ids: list) -> list:
-    """
-    Read the whole project list and find the configured project ids it does not hold.
-
-    Args:
-        client: the paced session
-        project_ids: the configured project ids
-
-    Returns:
-        The configured ids the team does not list, in the order given
-    """
-    listed = set()
-    cursor = None
-    while True:
-        rows, cursor = vercel_client.fetch_projects_page(client, cursor)
-        listed.update(transforms.project_id_of(raw) for raw in rows)
-        if cursor is None:
-            return [project_id for project_id in project_ids if project_id not in listed]
 
 
 def configuration_form() -> ConfigurationForm:
@@ -465,7 +443,12 @@ def configuration_form() -> ConfigurationForm:
             "billing_lookback_days": __DEFAULT_BILLING_LOOKBACK_DAYS,
             "max_billing_lookback_days": __MAX_BILLING_LOOKBACK_DAYS,
         },
-        tests=[("Read the team, its domains and its billing charges", verify_api_access)],
+        tests=[
+            (
+                "Read the team, its domains, its billing charges and, without project IDs, its events",
+                verify_api_access,
+            )
+        ],
     )
 
 

@@ -168,13 +168,17 @@ def sync_cron_jobs(raw_project: dict, project_id: str, state: dict, issues, coun
         key = _cron_key(row)
         _remember(known, key)
         current.append(key)
-    if skipped:
-        # A definition that could not be read may be one of the saved ones, so none is marked deleted
-        issues.cron_definitions_skipped += skipped
-        return
-    for key in [key for key in known if key not in current]:
+    # A definition that could not be read may be a saved one: a saved cron job with its path is not marked
+    # deleted, and when the skipped definition has no path, no saved cron job of the project is
+    issues.cron_definitions_skipped += len(skipped)
+    protected = [
+        key
+        for key in known
+        if key not in current and (None in skipped or key.partition(__KEY_SEPARATOR)[0] in skipped)
+    ]
+    for key in [key for key in known if key not in current and key not in protected]:
         _delete_cron(project_id, key, counts)
-    known[:] = current
+    known[:] = current + protected
 
 
 def sync_project_domains(client, project_id: str, state: dict, issues, counts: dict):

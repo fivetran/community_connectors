@@ -11,13 +11,19 @@ without charges.
 """
 
 # For counting billing days
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 # For the billing day boundary, midnight in Los Angeles in winter and in summer
 from zoneinfo import ZoneInfo
 
 # The paced, retrying client for the Vercel REST API
 import vercel_client
+
+# For enabling Logs in your connector code
+from fivetran_connector_sdk import Logging as log
+
+# For reporting skipped days on the Fivetran dashboard
+from fivetran_connector_sdk import Operations as op
 
 # The state key and the checkpoint
 from sync_state import BILLING_STATE, save_state, upsert_row
@@ -31,7 +37,8 @@ from transforms import RowIssues, build_billing_charge_row
 BILLING_TIME_ZONE = ZoneInfo("America/Los_Angeles")
 # The API returns rows dated up to this many days after today
 DAYS_AFTER_TODAY = 2
-# The oldest day a sync asks for, in days before today: the one year the endpoint answers
+# The oldest day a sync asks for, in days before the UTC date: the one year the endpoint answers. Also the
+# largest billing_history_days.
 OLDEST_DAY = 365
 
 
@@ -66,6 +73,19 @@ def _saved_day(value):
         return None
 
 
+def oldest_billing_day(now: datetime) -> date:
+    """
+    Tell the oldest day a sync asks for.
+
+    Args:
+        now: the time the sync started
+
+    Returns:
+        OLDEST_DAY days before the UTC date
+    """
+    return now.astimezone(timezone.utc).date() - timedelta(days=OLDEST_DAY)
+
+
 def billing_days(settings: dict, state: dict, now: datetime) -> list:
     """
     List the days this sync reads.
@@ -87,8 +107,9 @@ def billing_days(settings: dict, state: dict, now: datetime) -> list:
         # The lookback never reaches before the history the first sync read
         lookback = min(settings["billing_lookback_days"], settings["billing_history_days"])
         first = min(saved, today - timedelta(days=lookback))
-    # The endpoint keeps about a year of charges, so a sync after a long pause starts at the oldest day it serves
-    first = max(first, today - timedelta(days=OLDEST_DAY))
+    # The endpoint answers one year back, counted from the UTC date, which is a day ahead of Los Angeles in the
+    # evening there. A sync after a long pause starts at the oldest day it serves.
+    first = max(first, oldest_billing_day(now))
     return [first + timedelta(days=n) for n in range((last - first).days + 1)]
 
 
@@ -104,6 +125,15 @@ def sync_billing(client, settings: dict, state: dict, now: datetime, issues: Row
         issues: counts of values the sync could not use
         counts: rows written per table, updated in place
     """
+    saved = _saved_day(state[BILLING_STATE].get("resume_from"))
+    oldest = oldest_billing_day(now)
+    if saved is not None and saved < oldest:
+        message = (
+            f"Billing charges from {saved.isoformat()} to {(oldest - timedelta(days=1)).isoformat()} were not "
+            f"read: the last sync stopped there, and the endpoint answers no day older than {OLDEST_DAY} days."
+        )
+        log.warning(message)
+        op.warning(message)
     for day in billing_days(settings, state, now):
         next_day = day + timedelta(days=1)
         for raw in vercel_client.fetch_billing_charges(

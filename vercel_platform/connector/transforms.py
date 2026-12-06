@@ -87,6 +87,7 @@ class RowIssues:
         self.projects_not_found = 0
         self.cron_definitions_skipped = 0
         self.projects_not_listed = 0
+        self.deployment_projects_not_found = 0
 
 
 def _count(issues):
@@ -429,8 +430,8 @@ def build_cron_job_rows(raw_project: dict, issues=None) -> tuple:
         issues: counts of values the sync could not use
 
     Returns:
-        (one row per definition without duplicates, the number of definitions skipped because they have no
-        path or schedule)
+        (one row per definition without duplicates, the path of each definition skipped because it has no path
+        or schedule, None for one without a path)
 
     Raises:
         RecordLayoutError: if the definitions are not a list
@@ -438,17 +439,17 @@ def build_cron_job_rows(raw_project: dict, issues=None) -> tuple:
     project_id = _require_id(raw_project, "id", "a project")
     definitions = _mapping(raw_project.get("crons")).get("definitions")
     if definitions is None:
-        return [], 0
+        return [], []
     if not isinstance(definitions, list):
         raise RecordLayoutError(f"Project {project_id} has cron definitions that are not a list")
     rows = {}
-    skipped = 0
+    skipped = []
     for definition in definitions:
         definition = _mapping(definition)
         path = definition.get("path")
         schedule = definition.get("schedule")
         if not isinstance(path, str) or not isinstance(schedule, str) or not path or not schedule:
-            skipped += 1
+            skipped.append(path if isinstance(path, str) and path else None)
             continue
         rows[(path, schedule)] = _complete(
             PROJECT_CRON_JOB_TABLE,
@@ -634,11 +635,14 @@ def charge_id(raw: dict) -> str:
         raw: a FOCUS row from /v1/billing/charges
 
     Returns:
-        The SHA-256 hex digest of the key parts, with a null part written as an empty field
+        The SHA-256 hex digest of the key parts, with a null part written as an empty field and ChargeClass
+        left out when it is null
     """
-    text = __CHARGE_KEY_SEPARATOR.join(
-        "" if part is None else part for part in charge_key_parts(raw)
-    )
+    *parts, charge_class = charge_key_parts(raw)
+    text = __CHARGE_KEY_SEPARATOR.join("" if part is None else part for part in parts)
+    # ChargeClass is null on an ordinary charge, which then keeps the key of the seven other parts
+    if charge_class is not None:
+        text = f"{text}{__CHARGE_KEY_SEPARATOR}{charge_class}"
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 

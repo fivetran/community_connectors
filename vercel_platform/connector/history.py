@@ -83,24 +83,21 @@ def _entry(state: dict, section: str, scope: str) -> dict:
     return state[section][scope]
 
 
-def _created(raw: dict, field: str, what: str) -> int:
+def _created(raw: dict, field: str):
     """
     Read the creation time a record is paged by.
 
     Args:
         raw: the API record
         field: "created" for a deployment, "createdAt" for an event
-        what: the kind of record, for the error message
 
     Returns:
-        The time in Unix milliseconds
-
-    Raises:
-        RecordLayoutError: if the time is missing or not a whole number, because paging past it is impossible
+        The time in Unix milliseconds, or None when it is missing, not a whole number, or outside the calendar.
+        The row is still written, with a null time that its builder counts.
     """
     value = as_int(raw.get(field))
     if value is None or not 0 <= value <= __MAX_MILLISECONDS:
-        raise RecordLayoutError(f"The API returned {what} without a usable {field}")
+        return None
     return value
 
 
@@ -130,14 +127,25 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
             entry["window"] = window
         project_id = None if scope == ALL_PROJECTS else scope
         while True:
-            rows, next_until = vercel_client.fetch_deployments_page(
-                client, window["since"], window["until"], project_id
-            )
+            try:
+                rows, next_until = vercel_client.fetch_deployments_page(
+                    client, window["since"], window["until"], project_id
+                )
+            except vercel_client.VercelNotFoundError:
+                if project_id is None:
+                    raise
+                # The endpoint answers 404 for a project the team no longer has, or an ID that is wrong. The
+                # project's events are still read, and the next sync asks again from the same position.
+                issues.deployment_projects_not_found += 1
+                entry.pop("window")
+                save_state(state, issues)
+                break
             for raw in rows:
                 # A creation time after the sync started never becomes the saved position, so one bad
                 # value cannot stop later deployments from being read
-                created_at = min(_created(raw, "created", "a deployment"), now_ms)
-                window["newest"] = max(window["newest"], created_at)
+                created_at = _created(raw, "created")
+                if created_at is not None:
+                    window["newest"] = max(window["newest"], min(created_at, now_ms))
                 upsert_row(DEPLOYMENT_TABLE, build_deployment_row(raw, issues), counts)
             if next_until is None:
                 # A window that found no deployment leaves the position unset, so the next sync reads
@@ -191,9 +199,14 @@ def sync_events(client, settings: dict, state: dict, now_ms: int, issues: RowIss
             rows = vercel_client.fetch_events_page(
                 client, window["since"], until, project_id, limit
             )
-            created = [_created(raw, "createdAt", "an event") for raw in rows]
+            created = [_created(raw, "createdAt") for raw in rows]
+            usable = [created_at for created_at in created if created_at is not None]
             full = len(rows) >= limit
-            if full and len(set(created)) == 1:
+            if full and not usable:
+                raise RecordLayoutError(
+                    "The API returned a full page of events without a usable createdAt to page past"
+                )
+            if full and len(set(usable)) == 1:
                 # until cannot move past this millisecond, so the same page is read again with the largest
                 # limit the endpoint accepts, which reaches past the millisecond unless it holds more events
                 if limit >= vercel_client.EVENT_MAX_PAGE_SIZE:
@@ -203,7 +216,8 @@ def sync_events(client, settings: dict, state: dict, now_ms: int, issues: RowIss
                 limit = vercel_client.EVENT_MAX_PAGE_SIZE
                 continue
             for raw, created_at in zip(rows, created):
-                window["newest"] = max(window["newest"], min(created_at, now_ms))
+                if created_at is not None:
+                    window["newest"] = max(window["newest"], min(created_at, now_ms))
                 if raw.get("id") in window["boundary_ids"]:
                     continue
                 upsert_row(
@@ -217,7 +231,7 @@ def sync_events(client, settings: dict, state: dict, now_ms: int, issues: RowIss
                 entry.pop("window")
                 save_state(state, issues)
                 break
-            oldest = min(created)
+            oldest = min(usable)
             limit = vercel_client.EVENT_PAGE_SIZE
             window["until"] = oldest + 1
             window["boundary_ids"] = [

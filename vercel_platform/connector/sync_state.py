@@ -119,15 +119,22 @@ def report_issues(issues: RowIssues):
         op.warning(message)
     if issues.cron_definitions_skipped:
         message = (
-            f"Skipped {issues.cron_definitions_skipped} cron definition(s) without a path or schedule. No cron "
-            "job of their project was marked deleted on this sync."
+            f"Skipped {issues.cron_definitions_skipped} cron definition(s) without a path or schedule. A saved "
+            "cron job they could match was not marked deleted on this sync."
         )
         log.warning(message)
         op.warning(message)
     if issues.projects_not_listed:
         message = (
             f"{issues.projects_not_listed} configured project ID(s) are not in the team's project list. Check "
-            "project_ids: an ID is case-sensitive, and a deleted project's history is still read."
+            "project_ids: an ID is case-sensitive. A deleted project's events are still read."
+        )
+        log.warning(message)
+        op.warning(message)
+    if issues.deployment_projects_not_found:
+        message = (
+            f"Deployments of {issues.deployment_projects_not_found} configured project(s) were not found "
+            "(HTTP 404): the team no longer has the project, or the ID is wrong. Their events were read."
         )
         log.warning(message)
         op.warning(message)
