@@ -315,25 +315,24 @@ def _read_list(client, state, table, list_filter, fetch_page, id_of, handle_row,
     listed_set = set(listed)
     cursor = progress.get("cursor")
     resumed = cursor is not None
-    # A page can repeat only rows of the page before it (the last project, or the records of the edge's
-    # millisecond), so those are skipped. Kept for this run only: a list that resumes writes them again.
-    previous_page = set()
+    # A page repeats records already read (the last project of the page before, or the records of the edge's
+    # millisecond), so a record this sync has handled is skipped. Kept for this run only: a list that resumes
+    # writes the records its first page repeats again.
+    handled = set()
     while True:
         rows, next_cursor, refused = _fetch_page(fetch_page, cursor, resumed, table)
         if refused:
-            listed, listed_set, cursor, resumed, previous_page = [], set(), None, False, set()
+            listed, listed_set, cursor, resumed, handled = [], set(), None, False, set()
             continue
-        this_page = set()
         for raw in rows:
             record_id = id_of(raw)
-            this_page.add(record_id)
-            if record_id in previous_page:
+            if record_id in handled:
                 continue
+            handled.add(record_id)
             handle_row(raw, record_id)
             if record_id not in listed_set:
                 listed.append(record_id)
                 listed_set.add(record_id)
-        previous_page = this_page
         if next_cursor is None:
             break
         cursor = next_cursor
@@ -352,8 +351,8 @@ def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts
     Read the team's project list and write each selected project with its cron jobs and domains. After a
     complete list, mark deleted the projects the team no longer has.
 
-    Each next page of the project list starts with the last project of the page before it, so a project from the
-    page before is skipped.
+    Each next page of the project list starts with the last project of the page before it, so a project this
+    sync has already handled is skipped.
 
     Args:
         client: the paced session

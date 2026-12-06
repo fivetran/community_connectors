@@ -119,7 +119,7 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
         # The deployments of the page before, which the next page can return again. Kept only for this run:
         # a sync that resumes later writes them again, so a deployment whose state changed in between gets
         # its newer state.
-        edge_ids = set()
+        previous_page_ids = set()
         while True:
             try:
                 rows, next_until = vercel_client.fetch_deployments_page(
@@ -143,7 +143,7 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                 if created_at is not None:
                     window["newest"] = max(window["newest"], min(created_at, now_ms))
                 # A page starts with the deployments of the previous page edge's millisecond again
-                if raw.get("uid") in edge_ids:
+                if isinstance(raw.get("uid"), str) and raw["uid"] in previous_page_ids:
                     continue
                 upsert_row(DEPLOYMENT_TABLE, build_deployment_row(raw, issues, created_at), counts)
             if next_until is None:
@@ -163,8 +163,8 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                 save_state(state, issues)
                 break
             window["until"] = next_until
-            # The next page can repeat only deployments of this page: those of the edge's millisecond
-            edge_ids = {raw.get("uid") for raw in rows}
+            # The next page can repeat only deployments of this page, those of the edge's millisecond
+            previous_page_ids = {raw["uid"] for raw in rows if isinstance(raw.get("uid"), str)}
             save_state(state, issues)
 
 
