@@ -411,10 +411,12 @@ def until_param(cursor):
         cursor: pagination.next of the previous page
 
     Returns:
-        The cursor plus one when it is a whole number, otherwise the cursor unchanged
+        The cursor plus one when it is a whole number or the digits of one, otherwise the cursor unchanged
     """
     if isinstance(cursor, int) and not isinstance(cursor, bool):
         return cursor + 1
+    if isinstance(cursor, str) and cursor.isascii() and cursor.isdigit():
+        return int(cursor) + 1
     return cursor
 
 

@@ -116,6 +116,10 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
             entry["window"] = window
         project_id = None if scope == ALL_PROJECTS else scope
         rows_read = 0
+        # The deployments of the last page edge's millisecond, which the next page returns again. Kept only
+        # for this run: a sync that resumes later writes them again, so a deployment whose state changed in
+        # between gets its newer state.
+        edge_ids = []
         while True:
             try:
                 rows, next_until = vercel_client.fetch_deployments_page(
@@ -133,7 +137,6 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                 break
             created = [creation_ms(raw, "created", "createdAt") for raw in rows]
             rows_read += len(rows)
-            edge_ids = window.get("edge_ids") or []
             for raw, created_at in zip(rows, created):
                 # A creation time after the sync started never becomes the saved position, so one bad
                 # value cannot stop later deployments from being read
@@ -160,11 +163,11 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                 save_state(state, issues)
                 break
             window["until"] = next_until
-            # The deployments of the edge's millisecond, which the next page returns again
-            window["edge_ids"] = [
-                raw.get("uid")
-                for raw, created_at in zip(rows, created)
-                if created_at == next_until
+            # The edge's millisecond as a number, or None when the cursor is not one
+            stepped = vercel_client.until_param(next_until)
+            edge = stepped - 1 if isinstance(stepped, int) else None
+            edge_ids = [
+                raw.get("uid") for raw, created_at in zip(rows, created) if created_at == edge
             ]
             save_state(state, issues)
 

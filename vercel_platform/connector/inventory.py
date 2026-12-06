@@ -198,18 +198,20 @@ def sync_project_domains(client, project_id: str, state: dict, issues, counts: d
     """
     known = known_keys(state, PROJECT_DOMAIN_TABLE, project_id)
     current = []
+    seen = set()
     cursor = None
     try:
         while True:
             rows, cursor = vercel_client.fetch_project_domains_page(client, project_id, cursor)
             for raw in rows:
-                row = build_project_domain_row(raw, project_id, issues)
                 # The page after a page edge starts with the domains of the edge's millisecond again
-                if row["name"] in current:
+                if raw.get("name") in seen:
                     continue
+                row = build_project_domain_row(raw, project_id, issues)
                 upsert_row(PROJECT_DOMAIN_TABLE, row, counts)
                 _remember(known, row["name"])
                 current.append(row["name"])
+                seen.add(row["name"])
             if cursor is None:
                 break
     except vercel_client.VercelNotFoundError:
