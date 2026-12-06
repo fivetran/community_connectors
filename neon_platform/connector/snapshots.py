@@ -101,13 +101,44 @@ def forget_project(project_id: str, state: dict, counts: dict):
         counts: rows deleted per table, updated in place
     """
     # The branches an interrupted read wrote are in its saved progress, not yet in the saved list
-    interrupted = saved_map(branch_list_progress(state).pop(project_id, None) or {}, "current")
+    interrupted = _rows_of_progress(branch_list_progress(state).pop(project_id, None) or {})
     saved = state[BRANCHES_STATE].pop(project_id, None) or {}
     delete_missing_rows(BRANCHES_TABLE, {**saved, **interrupted}, {}, counts)
     delete_missing_rows(
         ENDPOINTS_TABLE, state[ENDPOINTS_STATE].pop(project_id, None) or {}, {}, counts
     )
     state[OPERATIONS_STATE].pop(project_id, None)
+
+
+def _rows_of_progress(progress: dict) -> dict:
+    """
+    Read every row an interrupted list read has written and no complete read has recorded yet.
+
+    Args:
+        progress: the saved progress of the list, empty when the last read finished
+
+    Returns:
+        Fingerprint by id: the rows of the read that saved the progress, and the rows it carried over from a
+        read before it whose position was not continued
+    """
+    return {**saved_map(progress, "carried"), **saved_map(progress, "current")}
+
+
+def _carried(written_before: dict, current: dict) -> dict:
+    """
+    Pick the rows a page position must carry besides the rows of its own read.
+
+    A read that starts again from the first page replaces the saved progress of the read before it. The rows
+    that read wrote would then be in no saved list, and one of them that is gone could never be marked deleted.
+
+    Args:
+        written_before: fingerprint by id of the rows earlier interrupted reads wrote
+        current: fingerprint by id of the rows this read has seen
+
+    Returns:
+        The rows of written_before this read has not seen
+    """
+    return {row_id: value for row_id, value in written_before.items() if row_id not in current}
 
 
 def _saved_cursor(progress: dict) -> Optional[str]:
@@ -147,7 +178,8 @@ def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts
     state[LIST_PROGRESS_STATE].pop(PROJECTS_STATE, None)
     # The rows an interrupted read wrote are known rows whether or not that read is continued, so one of them
     # that is gone can still be marked deleted
-    known = {**saved, **saved_map(progress, "current")}
+    written_before = _rows_of_progress(progress)
+    known = {**saved, **written_before}
     if progress.get("filter") != list_filter:
         progress = {}
 
@@ -190,6 +222,7 @@ def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts
             "filter": list_filter,
             "cursor": next_cursor,
             "current": current,
+            "carried": _carried(written_before, current),
             "unselected": unselected,
             "project_ids": project_ids,
             "unavailable": sorted(unavailable),
@@ -278,7 +311,8 @@ def sync_branches(client, project_id: str, state: dict, issues: RowIssues, count
 
     # The branches an interrupted read wrote are known rows whether or not that read is continued, so one of
     # them that is gone can still be marked deleted
-    known = {**saved, **saved_map(progress, "current")}
+    written_before = _rows_of_progress(progress)
+    known = {**saved, **written_before}
     current = {}
     resumed = False
     try:
@@ -295,7 +329,11 @@ def sync_branches(client, project_id: str, state: dict, issues: RowIssues, count
                 break
             # The page position is saved with the branches read so far, so an interrupted sync continues from
             # this page
-            interrupted[project_id] = {"cursor": next_cursor, "current": current}
+            interrupted[project_id] = {
+                "cursor": next_cursor,
+                "current": current,
+                "carried": _carried(written_before, current),
+            }
             save_state(state, issues)
             page = fetch_page(next_cursor)
     except neon_client.NeonNotFoundError:
