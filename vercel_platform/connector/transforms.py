@@ -47,9 +47,8 @@ __WHOLE_NUMBER_PATTERN = re.compile(r"-?[0-9]+\Z")
 __MIN_LONG = -(2**63)
 __MAX_LONG = 2**63 - 1
 __MILLISECONDS_PER_SECOND = 1000
-# A creation time is usable from just after 1970 to the start of the year 3000, a range every datetime
-# conversion holds exactly
-__MAX_CREATION_MILLISECONDS = 32_503_680_000_000
+# A time in milliseconds is usable after 1970 and before the year 3000, a range every datetime conversion holds
+__MAX_MILLISECONDS = 32_503_680_000_000
 # The fields that together identify one billing charge. Vercel documents no key for a charge row; the first seven
 # were unique across every row of a 45-day read, and RegionId and Tags.ProjectId can be null. ChargeClass keeps a
 # FOCUS correction row apart from the charge it corrects.
@@ -297,20 +296,16 @@ def ms_timestamp(value, issues=None):
 
     Returns:
         The UTC time as YYYY-MM-DDTHH:MM:SSZ, with six fraction digits when the time has milliseconds, or None
-        when the value is missing or is not a whole number of milliseconds in the range a datetime can hold
+        when the value is missing or is not a whole number of milliseconds after 1970 and before 3000
     """
     milliseconds = as_int(value, issues)
     if milliseconds is None:
         return None
-    if milliseconds < 0:
-        # No Vercel record was created before 1970
+    if not 0 < milliseconds < __MAX_MILLISECONDS:
+        # No Vercel time falls at or before 1970 or after the year 3000
         _count(issues)
         return None
-    try:
-        moment = datetime.fromtimestamp(milliseconds / __MILLISECONDS_PER_SECOND, tz=timezone.utc)
-    except (OverflowError, OSError, ValueError):
-        _count(issues)
-        return None
+    moment = datetime.fromtimestamp(milliseconds / __MILLISECONDS_PER_SECOND, tz=timezone.utc)
     return _format(moment)
 
 
@@ -327,14 +322,14 @@ def creation_ms(raw: dict, *fields: str):
     """
     for field in fields:
         value = as_int(raw.get(field))
-        if value is not None and 0 < value < __MAX_CREATION_MILLISECONDS:
+        if value is not None and 0 < value < __MAX_MILLISECONDS:
             return value
     return None
 
 
 def _creation_timestamp(raw: dict, fields: tuple, issues):
     """
-    Convert a record's creation time for its created_at column, counting it when none is usable.
+    Convert a record's creation time for its created_at column, counting it when no field supplies one.
 
     Args:
         raw: the API record
@@ -345,11 +340,10 @@ def _creation_timestamp(raw: dict, fields: tuple, issues):
         The UTC timestamp, or None
     """
     milliseconds = creation_ms(raw, *fields)
-    # A field that is present but unusable is counted even when a later field supplies the time
-    present = [field for field in fields if raw.get(field) is not None]
-    if milliseconds is None or creation_ms(raw, present[0]) is None:
+    if milliseconds is None:
         _count(issues)
-    return None if milliseconds is None else ms_timestamp(milliseconds, issues)
+        return None
+    return ms_timestamp(milliseconds, issues)
 
 
 def _mapping(value) -> dict:

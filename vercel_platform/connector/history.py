@@ -107,11 +107,10 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                 "since": since,
                 "until": None,
                 "newest": newest,
-                "rows_read": 0,
-                "usable_read": 0,
             }
             entry["window"] = window
         project_id = None if scope == ALL_PROJECTS else scope
+        rows_read = 0
         while True:
             try:
                 rows, next_until = vercel_client.fetch_deployments_page(
@@ -128,11 +127,7 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                 save_state(state, issues)
                 break
             created = [creation_ms(raw, "created", "createdAt") for raw in rows]
-            # Kept in the window, so a window resumed from a checkpoint still counts its earlier pages
-            window["rows_read"] = window.get("rows_read", 0) + len(rows)
-            window["usable_read"] = window.get("usable_read", 0) + sum(
-                1 for created_at in created if created_at is not None
-            )
+            rows_read += len(rows)
             for raw, created_at in zip(rows, created):
                 # A creation time after the sync started never becomes the saved position, so one bad
                 # value cannot stop later deployments from being read
@@ -140,9 +135,11 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                     window["newest"] = max(window["newest"], min(created_at, now_ms))
                 upsert_row(DEPLOYMENT_TABLE, build_deployment_row(raw, issues), counts)
             if next_until is None:
-                if window["rows_read"] and not window["usable_read"]:
-                    # Deployments without one usable time means the API changed how it sends them;
-                    # carrying on would read the whole history window again on every sync
+                if rows_read and not window["newest"]:
+                    # A first window whose deployments have no usable time means the API changed how it
+                    # sends them; carrying on would read the whole history window again on every sync. A
+                    # window that starts from a saved position, or resumes one with a usable time, never
+                    # fails here.
                     raise RecordLayoutError(
                         "The API returned deployments without a usable created time"
                     )
@@ -175,6 +172,7 @@ def sync_events(client, settings: dict, state: dict, now_ms: int, issues: RowIss
 
     Raises:
         VercelApiError: if a full page of events all share one millisecond, which no until value can page past
+        RecordLayoutError: if a full page has no usable createdAt, or a first window's events have none
     """
     for scope in scopes(settings):
         entry = _entry(state, EVENTS_STATE, scope)
@@ -188,12 +186,11 @@ def sync_events(client, settings: dict, state: dict, now_ms: int, issues: RowIss
                 "until": None,
                 "boundary_ids": [],
                 "newest": newest if isinstance(newest, int) and newest > 0 else 0,
-                "rows_read": 0,
-                "usable_read": 0,
             }
             entry["window"] = window
         project_id = None if scope == ALL_PROJECTS else scope
         limit = vercel_client.EVENT_PAGE_SIZE
+        rows_read = 0
         while True:
             until = None if window["until"] is None else iso_milliseconds(window["until"])
             rows = vercel_client.fetch_events_page(
@@ -216,8 +213,7 @@ def sync_events(client, settings: dict, state: dict, now_ms: int, issues: RowIss
                     )
                 limit = vercel_client.EVENT_MAX_PAGE_SIZE
                 continue
-            window["rows_read"] = window.get("rows_read", 0) + len(rows)
-            window["usable_read"] = window.get("usable_read", 0) + len(usable)
+            rows_read += len(rows)
             for raw, created_at in zip(rows, created):
                 if created_at is not None:
                     window["newest"] = max(window["newest"], min(created_at, now_ms))
@@ -229,9 +225,9 @@ def sync_events(client, settings: dict, state: dict, now_ms: int, issues: RowIss
                     counts,
                 )
             if not full:
-                if window["rows_read"] and not window["usable_read"]:
-                    # Events without one usable time means the API changed how it sends them; carrying
-                    # on would read the whole event history again on every sync
+                if rows_read and not window["newest"]:
+                    # A first window whose events have no usable time means the API changed how it sends
+                    # them; carrying on would read the whole event history again on every sync
                     raise RecordLayoutError("The API returned events without a usable createdAt")
                 if window["newest"]:
                     entry["newest"] = window["newest"]
