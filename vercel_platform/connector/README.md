@@ -118,7 +118,7 @@ Billing days start at midnight in Los Angeles, 07:00 or 08:00 UTC depending on d
 
 ## Data handling
 
-- Timestamps are normalized to UTC. Vercel sends most times as Unix milliseconds; billing times arrive as ISO 8601 text.
+- Timestamps are normalized to UTC. Vercel sends most times as Unix milliseconds; billing times arrive as ISO 8601 text. A time of zero, which means a time that is not set, is written as null.
 - Field names become snake_case columns. A deployment's `readyState` becomes `ready_state`, a project's `link.type`, `link.repoId` and `link.productionBranch` become `git_provider`, `git_repo_id` and `git_production_branch`, and a deployment's commit SHA, ref and repository come from whichever Git provider's fields its `meta` holds.
 - Every FOCUS cost and quantity is written as a DOUBLE. The API sends a whole number on some rows and a fraction on others in the same field.
 - A billing charge has no ID in the API. `charge_id` is the SHA-256 of `SubAccountId`, `ChargePeriodStart`, `SkuId`, `SkuPriceId`, `RegionId`, `Tags.ProjectId` and `ChargeCategory`, joined with the unit separator character (U+001F), with a null part written as an empty field. When `ChargeClass` is set, it is appended as an eighth part, which keeps a correction apart from the charge it corrects. `RegionId` and `Tags.ProjectId` can be null (subscription purchases carry no project), which a primary key column cannot hold. The parts are also written as their own columns.

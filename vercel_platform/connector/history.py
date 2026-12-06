@@ -92,6 +92,9 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
         now_ms: the time the sync started, in Unix milliseconds
         issues: counts of values the sync could not use
         counts: rows written per table, updated in place
+
+    Raises:
+        RecordLayoutError: if a first window's deployments have no usable creation time
     """
     for scope in scopes(settings):
         entry = _entry(state, DEPLOYMENTS_STATE, scope)

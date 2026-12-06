@@ -296,17 +296,31 @@ def ms_timestamp(value, issues=None):
 
     Returns:
         The UTC time as YYYY-MM-DDTHH:MM:SSZ, with six fraction digits when the time has milliseconds, or None
-        when the value is missing or is not a whole number of milliseconds after 1970 and before 3000
+        when the value is missing or zero (not set), or is not a whole number of milliseconds after 1970 and
+        before 3000, which is counted
     """
     milliseconds = as_int(value, issues)
-    if milliseconds is None:
+    if milliseconds is None or milliseconds == 0:
+        # Zero is the API's way of saying a time is not set, like a missing value
         return None
-    if not 0 < milliseconds < __MAX_MILLISECONDS:
-        # No Vercel time falls at or before 1970 or after the year 3000
+    if not usable_ms(milliseconds):
         _count(issues)
         return None
     moment = datetime.fromtimestamp(milliseconds / __MILLISECONDS_PER_SECOND, tz=timezone.utc)
     return _format(moment)
+
+
+def usable_ms(milliseconds: int) -> bool:
+    """
+    Tell whether a time in Unix milliseconds is one a Vercel record can have.
+
+    Args:
+        milliseconds: the time
+
+    Returns:
+        True after 1970 and before the year 3000
+    """
+    return 0 < milliseconds < __MAX_MILLISECONDS
 
 
 def creation_ms(raw: dict, *fields: str):
@@ -322,7 +336,7 @@ def creation_ms(raw: dict, *fields: str):
     """
     for field in fields:
         value = as_int(raw.get(field))
-        if value is not None and 0 < value < __MAX_MILLISECONDS:
+        if value is not None and usable_ms(value):
             return value
     return None
 
