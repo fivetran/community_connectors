@@ -402,8 +402,11 @@ def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts
             continue
         try:
             raw = vercel_client.fetch_project(client, project_id)
-            # The endpoint also resolves a project name, so a different project's record is not this one
-            found = project_id_of(raw) == project_id
+            # The endpoint also resolves a project name, so a different project's record says nothing about
+            # this one
+            if project_id_of(raw) != project_id:
+                raise RecordLayoutError(f"the read of {project_id} returned another project")
+            found = True
         except vercel_client.VercelNotFoundError:
             found = False
         except (vercel_client.VercelApiError, RecordLayoutError) as e:
