@@ -30,6 +30,7 @@ from vercel_tables import (
 
 # Row building
 from transforms import (
+    RecordLayoutError,
     RowIssues,
     build_cron_job_rows,
     build_domain_row,
@@ -188,8 +189,8 @@ def sync_project_domains(client, project_id: str, state: dict, issues, counts: d
     Write a project's domains and, once every page is read, mark deleted the ones the list no longer holds.
 
     A project deleted after the project list was read answers HTTP 404. Its domains are skipped and counted for a
-    dashboard warning, and the keys of any domain already written stay saved, so the next sync marks them
-    deleted when the project list no longer holds the project.
+    dashboard warning, and the keys of any domain already written stay saved, so a later sync marks them
+    deleted once the project list no longer holds the project and its own read answers 404.
 
     Args:
         client: the paced session
@@ -356,7 +357,9 @@ def _read_list(client, state, table, list_filter, fetch_page, id_of, handle_row,
 def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts: dict):
     """
     Read the team's project list and write each selected project with its cron jobs and domains. After a
-    complete list, mark deleted the projects the team no longer has.
+    complete list, read each known or selected project the list left out on its own: one that answers is
+    written, one that answers 404 is marked deleted, and one whose read fails any other way is kept and
+    reported.
 
     Each next page of the project list starts with the last project of the page before it, so a project this
     sync has already handled is skipped.
@@ -399,19 +402,23 @@ def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts
             continue
         try:
             raw = vercel_client.fetch_project(client, project_id)
+            # The endpoint also resolves a project name, so a different project's record is not this one
+            found = project_id_of(raw) == project_id
         except vercel_client.VercelNotFoundError:
+            found = False
+        except (vercel_client.VercelApiError, RecordLayoutError) as e:
+            # Anything but the API's own 404 proves nothing, so the project is kept and reported
+            log.warning(f"Project {project_id} could not be confirmed: {e}")
+            issues.projects_unconfirmed += 1
+            continue
+        if not found:
             if project_id in known:
                 forget_project(project_id, state, counts, mark_deleted=True)
             if project_id in selected:
                 issues.projects_not_listed += 1
             continue
-        except vercel_client.VercelApiError as e:
-            # Anything but the API's own 404 proves nothing, so the project is kept and reported
-            log.warning(f"Project {project_id} could not be confirmed: {e}")
-            issues.projects_unconfirmed += 1
-            continue
         listed_ids.add(project_id)
-        handle_project(raw, project_id_of(raw))
+        handle_project(raw, project_id)
     for project_id in list(known):
         if project_id not in listed_ids:
             continue

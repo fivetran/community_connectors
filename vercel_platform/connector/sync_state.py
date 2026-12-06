@@ -129,8 +129,8 @@ def report_issues(issues: RowIssues):
         op.warning(message)
     if issues.projects_not_listed:
         message = (
-            f"{issues.projects_not_listed} configured project ID(s) are not in the team's project list. Check "
-            "project_ids: an ID is case-sensitive. A deleted project's events are still read."
+            f"{issues.projects_not_listed} configured project ID(s) answered HTTP 404: the team no longer has "
+            "the project, or the ID is wrong (IDs are case-sensitive). Their events are still read."
         )
         log.warning(message)
         op.warning(message)
