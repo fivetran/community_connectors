@@ -1,9 +1,10 @@
 """The team, its projects with their cron jobs and domains, and the team's domains.
 
 These lists are read in full on every sync. A row the connector wrote is marked deleted once a complete list no
-longer holds it. A list is complete when one sync read every page of it: the project list and the team domain
-list are checkpointed after every page, and a sync that continues an interrupted list writes rows but marks none
-deleted, because its pages come from two different moments.
+longer holds it, and a project only after its own read also answers 404. A list is complete when one sync read
+every page of it: the project list and the team domain list are checkpointed after every page, and a sync that
+continues an interrupted list writes rows but marks none deleted, because its pages come from two different
+moments.
 """
 
 # The paced, retrying client for the Vercel REST API
@@ -234,8 +235,9 @@ def forget_project(project_id: str, state: dict, counts: dict, mark_deleted: boo
         project_id: the project id
         state: the sync state, updated in place
         counts: rows deleted per table, updated in place
-        mark_deleted: True when a complete project list no longer holds the project; False when it is still
-            listed and the configuration no longer selects it, so its rows stay as they are
+        mark_deleted: True when a complete project list no longer holds the project and its own read answered
+            404; False when it is still listed and the configuration no longer selects it, so its rows stay
+            as they are
     """
     if mark_deleted:
         _delete(PROJECT_TABLE, {"id": project_id}, counts)
@@ -388,17 +390,32 @@ def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts
     )
     if not complete:
         return
-    issues.projects_not_listed += sum(1 for project_id in selected if project_id not in listed)
     listed_ids = set(listed)
+    # A project updated while the list was read can move onto a page already read, so the list alone does
+    # not prove a project is gone; only the project's own 404 does. A selected project the list left out is
+    # read the same way, so it is written and not reported as missing.
+    for project_id in list(dict.fromkeys(list(known) + list(selected))):
+        if project_id in listed_ids:
+            continue
+        try:
+            raw = vercel_client.fetch_project(client, project_id)
+        except vercel_client.VercelNotFoundError:
+            if project_id in known:
+                forget_project(project_id, state, counts, mark_deleted=True)
+            if project_id in selected:
+                issues.projects_not_listed += 1
+            continue
+        except vercel_client.VercelApiError as e:
+            # Anything but the API's own 404 proves nothing, so the project is kept and reported
+            log.warning(f"Project {project_id} could not be confirmed: {e}")
+            issues.projects_unconfirmed += 1
+            continue
+        listed_ids.add(project_id)
+        handle_project(raw, project_id_of(raw))
     for project_id in list(known):
         if project_id not in listed_ids:
-            # A project updated while the list was read can move onto a page already read, so the list
-            # alone does not prove it is gone; only the project's own 404 does
-            try:
-                vercel_client.fetch_project(client, project_id)
-            except vercel_client.VercelNotFoundError:
-                forget_project(project_id, state, counts, mark_deleted=True)
-        elif selected and project_id not in selected:
+            continue
+        if selected and project_id not in selected:
             forget_project(project_id, state, counts, mark_deleted=False)
 
 

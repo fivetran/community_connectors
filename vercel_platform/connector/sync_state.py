@@ -134,6 +134,13 @@ def report_issues(issues: RowIssues):
         )
         log.warning(message)
         op.warning(message)
+    if issues.projects_unconfirmed:
+        message = (
+            f"{issues.projects_unconfirmed} project(s) missing from the project list could not be confirmed "
+            "with their own read, so they were neither written nor marked deleted. The next sync tries again."
+        )
+        log.warning(message)
+        op.warning(message)
     if issues.deployment_projects_not_found:
         message = (
             f"Deployments of {issues.deployment_projects_not_found} configured project(s) were not found "

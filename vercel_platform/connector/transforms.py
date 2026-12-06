@@ -90,6 +90,7 @@ class RowIssues:
         self.cron_definitions_skipped = 0
         self.projects_not_listed = 0
         self.deployment_projects_not_found = 0
+        self.projects_unconfirmed = 0
 
 
 def _count(issues):
