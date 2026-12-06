@@ -205,7 +205,7 @@ def sync_project_domains(client, project_id: str, state: dict, issues, counts: d
             rows, cursor = vercel_client.fetch_project_domains_page(client, project_id, cursor)
             for raw in rows:
                 # The page after a page edge starts with the domains of the edge's millisecond again
-                if raw.get("name") in seen:
+                if isinstance(raw.get("name"), str) and raw["name"] in seen:
                     continue
                 row = build_project_domain_row(raw, project_id, issues)
                 upsert_row(PROJECT_DOMAIN_TABLE, row, counts)
@@ -396,9 +396,11 @@ def sync_domains(client, state: dict, issues: RowIssues, counts: dict):
     known = known_keys(state, DOMAIN_TABLE)
 
     def handle_domain(raw, listed):
-        row = build_domain_row(raw, issues)
-        if row["id"] in listed:
+        # The page after a page edge starts with the domains of the edge's millisecond again; they are
+        # skipped before their row is built, so a bad value is counted once
+        if isinstance(raw.get("id"), str) and raw["id"] in listed:
             return None
+        row = build_domain_row(raw, issues)
         upsert_row(DOMAIN_TABLE, row, counts)
         _remember(known, row["id"])
         return row["id"]

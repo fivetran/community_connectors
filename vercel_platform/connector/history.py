@@ -167,7 +167,9 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
             stepped = vercel_client.until_param(next_until)
             edge = stepped - 1 if isinstance(stepped, int) else None
             edge_ids = [
-                raw.get("uid") for raw, created_at in zip(rows, created) if created_at == edge
+                raw.get("uid")
+                for raw, created_at in zip(rows, created)
+                if edge is not None and created_at == edge
             ]
             save_state(state, issues)
 
