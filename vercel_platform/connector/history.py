@@ -163,9 +163,9 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                 save_state(state, issues)
                 break
             window["until"] = next_until
-            # The edge's millisecond as a number, or None when the cursor is not one
-            stepped = vercel_client.until_param(next_until)
-            edge = stepped - 1 if isinstance(stepped, int) else None
+            # The edge is the oldest usable creation time on the page, which the next page repeats
+            usable = [created_at for created_at in created if created_at is not None]
+            edge = min(usable) if usable else None
             edge_ids = [
                 raw.get("uid")
                 for raw, created_at in zip(rows, created)
