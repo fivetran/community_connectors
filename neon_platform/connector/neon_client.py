@@ -17,6 +17,9 @@ malformed response, because the connector marks rows deleted when a complete lis
 # For pacing requests and waiting between retries
 import time
 
+# For the type hints of the page reader that continues from a saved cursor
+from typing import Callable, Optional
+
 # For encoding ids into the URL path
 from urllib.parse import quote
 
@@ -55,6 +58,8 @@ __CONSUMPTION_REQUEST_DELAY_SECONDS = 1.25
 # Page sizes: the largest the API allows for projects, operations and consumption, and a bounded page for branches
 __PROJECT_PAGE_SIZE = 400
 __BRANCH_PAGE_SIZE = 1000
+# The statuses that mean the API refused a request as sent, which for a saved cursor means the cursor
+__REFUSED_CURSOR_STATUSES = (400, 404, 410, 422)
 __OPERATION_PAGE_SIZE = 1000
 __CONSUMPTION_PAGE_SIZES = {"projects": 100, "branches": 1000}
 
@@ -81,6 +86,9 @@ __PATH_SAFE_CHARACTERS = ""
 
 class NeonApiError(RuntimeError):
     """The API returned something the connector cannot use, so the sync stops instead of losing data."""
+
+    # The HTTP status the API answered with, or None when the failure was not an HTTP status
+    status_code = None
 
 
 class NeonNotFoundError(NeonApiError):
@@ -307,12 +315,15 @@ def classify_error(response, label: str, attempts: int) -> NeonApiError:
     if message:
         detail = f"{detail}: {message}"
     if status_code == 404 and body is not None:
-        return NeonNotFoundError(detail)
-    if status_code == __PLAN_REFUSAL_STATUS and message.casefold().startswith(
+        error = NeonNotFoundError(detail)
+    elif status_code == __PLAN_REFUSAL_STATUS and message.casefold().startswith(
         __PLAN_REFUSAL_MESSAGES
     ):
-        return ConsumptionUnavailableError(detail)
-    return NeonApiError(detail)
+        error = ConsumptionUnavailableError(detail)
+    else:
+        error = NeonApiError(detail)
+    error.status_code = status_code
+    return error
 
 
 def rows_from_body(body: dict, key: str, label: str) -> list:
@@ -338,22 +349,35 @@ def rows_from_body(body: dict, key: str, label: str) -> list:
     return rows
 
 
-def _pagination_value(body: dict, key: str):
+def _pagination_value(body: dict, key: str, label: str):
     """
     Read one value of a response's pagination object.
+
+    A pagination object or a cursor of the wrong type is refused. Reading it as "no further page" would end the
+    list early, and the caller would then treat the rows it never saw as gone.
 
     Args:
         body: the decoded response
         key: "cursor" or "next"
+        label: what was fetched, for error messages
 
     Returns:
-        The value when it is a non-empty string, otherwise None
+        The value when it is a non-empty string, or None when the response carries none
+
+    Raises:
+        NeonApiError: if pagination is present and not an object, or the value is present and not a string
     """
     pagination = body.get("pagination")
-    if not isinstance(pagination, dict):
+    if pagination is None:
         return None
+    if not isinstance(pagination, dict):
+        raise NeonApiError(f"{label}: the response's pagination is not an object")
     value = pagination.get(key)
-    return value if isinstance(value, str) and value else None
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise NeonApiError(f"{label}: the response's pagination {key} is not a string")
+    return value or None
 
 
 def next_cursor_after(cursor, next_cursor, label: str):
@@ -376,6 +400,55 @@ def next_cursor_after(cursor, next_cursor, label: str):
     return next_cursor
 
 
+def consumption_page_size(scope: str) -> int:
+    """
+    Tell how many entries a full page of a consumption endpoint holds.
+
+    Args:
+        scope: "projects" or "branches"
+
+    Returns:
+        The limit the endpoint is requested with
+    """
+    return __CONSUMPTION_PAGE_SIZES[scope]
+
+
+def fetch_from_saved_cursor(
+    fetch_page: Callable, saved_cursor: Optional[str], label: str
+) -> tuple:
+    """
+    Fetch the page a list read was interrupted before, or the first page when the saved cursor is refused.
+
+    A cursor saved by an earlier sync can be one the API no longer accepts. Failing on it would fail every
+    later sync the same way, so the list is read again from its start instead. Only a status that means the
+    request itself was refused does this. A rate limit, a server error or a timeout keeps the saved position
+    and fails the sync, so the next sync tries the same page again.
+
+    Args:
+        fetch_page: a function that takes a cursor, or None for the first page, and returns one page
+        saved_cursor: the cursor saved before the interruption, or None when there is none
+        label: what is being fetched, for the log
+
+    Returns:
+        (the page, whether it was fetched with the saved cursor)
+
+    Raises:
+        NeonApiError: when the saved page failed for a reason other than a refused request, or the first page
+            cannot be read either, which includes NeonNotFoundError when the thing the list belongs to is gone
+    """
+    if saved_cursor is None:
+        return fetch_page(None), False
+    try:
+        return fetch_page(saved_cursor), True
+    except NeonApiError as e:
+        if e.status_code not in __REFUSED_CURSOR_STATUSES:
+            raise
+        log.warning(
+            f"{label}: the saved page position could not be read ({e}); reading from the start"
+        )
+        return fetch_page(None), False
+
+
 def _cursor_of_full_page(
     body: dict, rows: list, page_size: int, cursor, label: str, unlisted: int = 0
 ):
@@ -396,9 +469,10 @@ def _cursor_of_full_page(
     Raises:
         NeonApiError: if a page full of records carries no cursor, so the rest of the list cannot be read
     """
+    # Read before the short-page return, so a malformed pagination object is refused on every page
+    next_cursor = _pagination_value(body, "cursor", label)
     if len(rows) + unlisted < page_size:
         return None
-    next_cursor = _pagination_value(body, "cursor")
     if next_cursor is None:
         if unlisted:
             # The caller already treats a page that names unread records as an incomplete list
@@ -463,7 +537,12 @@ def fetch_branches_page(client: NeonClient, project_id: str, cursor=None) -> tup
     path = f"/projects/{quote(project_id, safe=__PATH_SAFE_CHARACTERS)}/branches"
     body = get_json_with_retry(client, path, params, label)
     rows = rows_from_body(body, "branches", label)
-    return rows, next_cursor_after(cursor, _pagination_value(body, "next"), label)
+    next_cursor = _pagination_value(body, "next", label)
+    if next_cursor is None and len(rows) >= __BRANCH_PAGE_SIZE:
+        # Every full page carries pagination.next, and the list ends with a page that carries none. A full
+        # page without one would otherwise be read as the end of the list, and the branches after it as gone.
+        raise NeonApiError(f"{label}: a full page came back without a next cursor")
+    return rows, next_cursor_after(cursor, next_cursor, label)
 
 
 def fetch_endpoints(client: NeonClient, project_id: str) -> list:
@@ -590,5 +669,7 @@ def fetch_consumption_page(
     degraded = body.get("degraded_sources") or []
     if not isinstance(degraded, list) or not all(isinstance(source, str) for source in degraded):
         raise NeonApiError(f"{label}: degraded_sources is not a list of names")
-    next_cursor = _pagination_value(body, "cursor") if entries else None
+    next_cursor = _pagination_value(body, "cursor", label)
+    if not entries:
+        next_cursor = None
     return entries, degraded, next_cursor_after(cursor, next_cursor, label)

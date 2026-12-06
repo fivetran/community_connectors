@@ -110,9 +110,17 @@ def sync_operations(
     reread_open_operations(client, project_id, progress["open"], now, issues, counts)
 
     floor = timestamp_value(progress["high_water"]) if progress["high_water"] else None
-    cursor = progress["read_cursor"]
+
+    def fetch_page(cursor):
+        return neon_client.fetch_operations_page(client, project_id, cursor)
+
+    # A saved cursor the API refuses reads the operations again from the newest. The high-water mark is kept, so
+    # that read still stops where the last completed one did.
+    page, _ = neon_client.fetch_from_saved_cursor(
+        fetch_page, progress["read_cursor"], f"operations of project {project_id}"
+    )
     while True:
-        raws, next_cursor = neon_client.fetch_operations_page(client, project_id, cursor)
+        raws, next_cursor = page
         reached_floor = False
         for raw in raws:
             row = build_operation_row(raw, project_id, issues)
@@ -127,9 +135,9 @@ def sync_operations(
                 progress["read_newest"] = row["created_at"]
         if reached_floor or next_cursor is None:
             break
-        cursor = next_cursor
-        progress["read_cursor"] = cursor
+        progress["read_cursor"] = next_cursor
         save_state(state, issues)
+        page = fetch_page(next_cursor)
 
     if progress["read_newest"] is not None:
         progress["high_water"] = progress["read_newest"]

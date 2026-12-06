@@ -18,12 +18,15 @@ BRANCHES_STATE = "branches"
 ENDPOINTS_STATE = "endpoints"
 OPERATIONS_STATE = "operations"
 CONSUMPTION_STATE = "consumption"
+# The page position of a project list or branch list that a sync was interrupted in
+LIST_PROGRESS_STATE = "list_progress"
 __STATE_KEYS = (
     PROJECTS_STATE,
     BRANCHES_STATE,
     ENDPOINTS_STATE,
     OPERATIONS_STATE,
     CONSUMPTION_STATE,
+    LIST_PROGRESS_STATE,
 )
 
 
@@ -52,6 +55,22 @@ def saved_map(section: dict, key: str) -> dict:
     """
     value = section.get(key)
     return value if isinstance(value, dict) else {}
+
+
+def branch_list_progress(state: dict) -> dict:
+    """
+    Read the saved page positions of interrupted branch lists, by project id.
+
+    Args:
+        state: the sync state
+
+    Returns:
+        The dictionary held in the state, created when it is missing, so a change to it is a change to the state
+    """
+    section = state[LIST_PROGRESS_STATE]
+    if not isinstance(section.get(BRANCHES_STATE), dict):
+        section[BRANCHES_STATE] = {}
+    return section[BRANCHES_STATE]
 
 
 def report_issues(issues: RowIssues):

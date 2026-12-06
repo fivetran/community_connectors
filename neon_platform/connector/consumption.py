@@ -1,11 +1,15 @@
 """Consumption history for the Neon Platform connector.
 
 Usage is read in time windows from each table's saved position to the bucket in progress. A bucket is one day
-for the daily tables and one hour for the hourly ones.
+for the daily tables and one hour for the hourly ones. A window is checkpointed after every full page with the
+page position, so a sync that stops inside a window continues from that page.
 """
 
 # For time windows
 from datetime import datetime, timedelta, timezone
+
+# For the type hints of the page position a window continues from
+from typing import Callable, Optional
 
 # The paced, retrying client for the Neon management API
 import neon_client
@@ -102,8 +106,12 @@ def project_id_batches(spec: dict, settings: dict, project_ids: list) -> list:
         A list of project id lists, one per request sequence. [None] reads every project of the organization,
         including deleted ones, which only the project-level endpoint supports.
     """
-    if spec["scope"] == "projects" and not settings["project_ids"]:
-        return [None]
+    if spec["scope"] == "projects":
+        if not settings["project_ids"]:
+            return [None]
+        # The configured ids are requested, not the ones the project list returned, so a configured project
+        # that has been deleted is still asked for. The API ignores an id it does not know.
+        project_ids = list(settings["project_ids"])
     batches = []
     for first in range(0, len(project_ids), neon_client.MAX_PROJECT_IDS_PER_REQUEST):
         last = first + neon_client.MAX_PROJECT_IDS_PER_REQUEST
@@ -112,7 +120,16 @@ def project_id_batches(spec: dict, settings: dict, project_ids: list) -> list:
 
 
 def sync_consumption_window(
-    client, spec: dict, settings: dict, batches: list, start, end, issues, counts
+    client,
+    spec: dict,
+    settings: dict,
+    batches: list,
+    start,
+    end,
+    issues,
+    counts,
+    resume_from: Optional[tuple] = None,
+    page_done: Optional[Callable] = None,
 ) -> list:
     """
     Read one time window of one consumption table and upsert its rows.
@@ -126,16 +143,22 @@ def sync_consumption_window(
         end: the moment the window stops before
         issues: counts of values the sync could not use
         counts: rows written per table, updated in place
+        resume_from: (batch index, cursor) of the page an interrupted read of this window stopped before, or None
+        page_done: called after every full page and every batch but the last with (the index of the batch the
+            next page belongs to, that page's cursor or None for a batch's first page, the sources that failed
+            so far)
 
     Returns:
         The sorted names of the sources whose read failed somewhere in the window; empty when all were read
     """
     table = spec["table"]
     degraded = set()
-    for batch in batches:
-        cursor = None
-        while True:
-            entries, page_degraded, next_cursor = neon_client.fetch_consumption_page(
+    first_batch, saved_cursor = resume_from or (0, None)
+    for index in range(first_batch, len(batches)):
+        batch = batches[index]
+
+        def fetch_page(cursor, batch=batch):
+            return neon_client.fetch_consumption_page(
                 client,
                 spec["scope"],
                 settings["org_id"],
@@ -146,6 +169,14 @@ def sync_consumption_window(
                 spec["metrics"],
                 cursor,
             )
+
+        # A saved cursor the API refuses reads its batch again from the first page. The rows are upserts, so
+        # reading a page twice writes the same rows.
+        page, _ = neon_client.fetch_from_saved_cursor(
+            fetch_page, saved_cursor if index == first_batch else None, table
+        )
+        while True:
+            entries, page_degraded, next_cursor = page
             degraded.update(page_degraded)
             for entry in entries:
                 for row in build_consumption_rows(
@@ -158,8 +189,43 @@ def sync_consumption_window(
                     counts[table] = counts.get(table, 0) + 1
             if next_cursor is None:
                 break
-            cursor = next_cursor
+            # A page that is not full is followed only by the empty page that ends the list, so its position
+            # is not worth a checkpoint
+            if page_done is not None and len(entries) >= neon_client.consumption_page_size(
+                spec["scope"]
+            ):
+                page_done(index, next_cursor, degraded)
+            page = fetch_page(next_cursor)
+        if page_done is not None and index + 1 < len(batches):
+            page_done(index + 1, None, degraded)
     return sorted(degraded)
+
+
+def _resume_point(saved: dict, window: dict, count: int) -> Optional[tuple]:
+    """
+    Find where an interrupted read of a window stopped, if the saved page position belongs to this window.
+
+    The position is used only while the bucket in progress is the one it was saved in. Later than that, the
+    pages read before the interruption no longer hold the latest values of the recent buckets, so the window
+    is read from its first page.
+
+    Args:
+        saved: the table's saved progress
+        window: the window's start, end, bucket in progress and batches fingerprint, as saved with a page
+        count: how many batches there are
+
+    Returns:
+        (batch index, cursor or None), or None when the window is read from its first page
+    """
+    page = saved_map(saved, "page")
+    if any(page.get(key) != value for key, value in window.items()):
+        return None
+    batch, cursor = page.get("batch"), page.get("cursor")
+    if not isinstance(batch, int) or isinstance(batch, bool) or not 0 <= batch < count:
+        return None
+    if cursor is not None and not (isinstance(cursor, str) and cursor):
+        return None
+    return batch, cursor
 
 
 def _saved_time(saved: dict, table: str, key: str):
@@ -206,9 +272,14 @@ def sync_consumption(
     starts earlier than the API still holds. The bucket in progress is read on every sync and is never recorded
     as done.
 
-    A read requested by project id covers only the projects the project list returned. When that list was
-    incomplete, the rows are written and the saved position does not move, so the next sync reads the same
-    range for the projects that were missing.
+    Branch usage is requested for the projects the project list returned. When that list was incomplete, the
+    rows are written and the saved position does not move, so the next sync reads the same range for the
+    projects that were missing. Project usage is requested for the whole organization, or for the configured
+    project_ids, and does not depend on the list.
+
+    Inside a window, the position of the next page is checkpointed after every full page. A sync that stops there
+    continues from that page when it next reads the same window with the same projects while the same bucket
+    is in progress, and otherwise reads the window from its first page.
 
     A read that reaches the bucket in progress without a single row, for an organization that has projects, is
     reported with a warning.
@@ -222,7 +293,7 @@ def sync_consumption(
         spec: one entry of consumption_tables()
         settings: the parsed configuration
         project_ids: the ids of the projects this sync read
-        state: the sync state, checkpointed after every window
+        state: the sync state, checkpointed after every page and every window
         now: the current time, taken when this table's read starts
         issues: counts of values the sync could not use
         counts: rows written per table, updated in place
@@ -256,13 +327,47 @@ def sync_consumption(
     first_start = start
 
     batches = project_id_batches(spec, settings, project_ids)
+    batches_fingerprint = fingerprint({"batches": batches})
     windows_left = settings["max_windows_per_sync"]
-    position_is_frozen = batches != [None] and not project_list_is_complete
+    position_is_frozen = spec["scope"] == "branches" and not project_list_is_complete
     rows_before = counts.get(table, 0)
+    continued = False
     while start < end and windows_left > 0:
         window_end = min(start + bucket * spec["window"], end)
+        window = {
+            "start": start.strftime(__STATE_TIME_FORMAT),
+            "end": window_end.strftime(__STATE_TIME_FORMAT),
+            "bucket": current_bucket.strftime(__STATE_TIME_FORMAT),
+            "batches": batches_fingerprint,
+        }
+        # Only the first window of a sync can continue an interrupted read
+        resume_from = None
+        if start == first_start and not position_is_frozen:
+            resume_from = _resume_point(saved, window, len(batches))
+            continued = resume_from is not None
+
+        def page_done(batch: int, cursor: Optional[str], failed_sources: set, window=window):
+            # A window that is going to be read again in full is not continued from a page
+            if position_is_frozen or failed_sources:
+                return
+            entry = saved_map(state[CONSUMPTION_STATE], table)
+            entry = dict(entry) if entry.get("project_filter") == project_filter else {}
+            entry["project_filter"] = project_filter
+            entry["page"] = {**window, "batch": batch, "cursor": cursor}
+            state[CONSUMPTION_STATE][table] = entry
+            save_state(state, issues)
+
         degraded = sync_consumption_window(
-            client, spec, settings, batches, start, window_end, issues, counts
+            client,
+            spec,
+            settings,
+            batches,
+            start,
+            window_end,
+            issues,
+            counts,
+            resume_from,
+            page_done,
         )
         if degraded:
             position_is_frozen = True
@@ -279,6 +384,11 @@ def sync_consumption(
                 "project_filter": project_filter,
                 "read_at": current_bucket.strftime(__STATE_TIME_FORMAT),
             }
+        else:
+            # The window is read again in full by the next sync, so no page position of it is kept
+            entry = saved_map(state[CONSUMPTION_STATE], table)
+            if "page" in entry:
+                state[CONSUMPTION_STATE][table] = {k: v for k, v in entry.items() if k != "page"}
         save_state(state, issues)
         start = window_end
         windows_left -= 1
@@ -287,7 +397,7 @@ def sync_consumption(
         log.info(
             f"{table}: read up to {start.strftime(__STATE_TIME_FORMAT)}; the next sync continues"
         )
-    elif project_ids and counts.get(table, 0) == rows_before:
+    elif project_ids and not continued and counts.get(table, 0) == rows_before:
         # The API can answer HTTP 200 with no usage for a request it does not serve in full. A read through the
         # bucket in progress that wrote no row for an organization that has projects is therefore reported on
         # the dashboard. The position still moves: Neon also returns no usage for periods before an

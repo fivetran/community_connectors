@@ -2,7 +2,15 @@
 
 Each list is read in full on every sync. A row is upserted only when its fingerprint differs from the one saved
 by the last sync, and a row the last sync wrote is marked deleted once a complete list no longer holds it.
+
+The project list and each branch list are checkpointed after every page with the page position and the rows
+read so far, so a sync that stops midway continues from that page. A list is taken as proof that a row is gone
+only when one sync read all of it. A read that continued an interrupted one writes rows and marks none deleted,
+because its pages come from two different moments.
 """
+
+# For the type hint of a saved page cursor
+from typing import Optional
 
 # The paced, retrying client for the Neon management API
 import neon_client
@@ -13,12 +21,15 @@ from fivetran_connector_sdk import Logging as log
 # For supporting Data operations like upsert(), update(), delete() and checkpoint()
 from fivetran_connector_sdk import Operations as op
 
-# The state keys and the saved-dictionary reader
+# The state keys, the saved-dictionary reader and the checkpoint
 from sync_state import (
     BRANCHES_STATE,
     ENDPOINTS_STATE,
+    LIST_PROGRESS_STATE,
     OPERATIONS_STATE,
     PROJECTS_STATE,
+    branch_list_progress,
+    save_state,
     saved_map,
 )
 
@@ -88,13 +99,28 @@ def forget_project(project_id: str, state: dict, counts: dict):
         state: the sync state, updated in place
         counts: rows deleted per table, updated in place
     """
-    delete_missing_rows(
-        BRANCHES_TABLE, state[BRANCHES_STATE].pop(project_id, None) or {}, {}, counts
-    )
+    # The branches an interrupted read wrote are in its saved progress, not yet in the saved list
+    interrupted = saved_map(branch_list_progress(state).pop(project_id, None) or {}, "current")
+    saved = state[BRANCHES_STATE].pop(project_id, None) or {}
+    delete_missing_rows(BRANCHES_TABLE, {**saved, **interrupted}, {}, counts)
     delete_missing_rows(
         ENDPOINTS_TABLE, state[ENDPOINTS_STATE].pop(project_id, None) or {}, {}, counts
     )
     state[OPERATIONS_STATE].pop(project_id, None)
+
+
+def _saved_cursor(progress: dict) -> Optional[str]:
+    """
+    Read the page cursor of an interrupted list read.
+
+    Args:
+        progress: the saved progress of the list, empty when the last read finished
+
+    Returns:
+        The cursor, or None when there is no usable one
+    """
+    cursor = progress.get("cursor")
+    return cursor if isinstance(cursor, str) and cursor else None
 
 
 def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts: dict) -> tuple:
@@ -104,42 +130,70 @@ def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts
     Args:
         client: the paced session
         settings: the parsed configuration
-        state: the sync state, updated in place
+        state: the sync state, checkpointed after every page but the last
         issues: counts of values the sync could not use
         counts: rows written and deleted per table, updated in place
 
     Returns:
         (the ids of the projects to sync, in the order the API lists them; whether the list was complete, which
-        is False when the API named projects it could not read in time)
+        is False when the API named projects it could not read in time or the read continued an interrupted one)
     """
     selected = settings["project_ids"]
     saved = state[PROJECTS_STATE]
-    current = {}
+    # A read interrupted under another org_id or project_ids covered other projects, so it is not continued
+    list_filter = fingerprint({"org_id": settings["org_id"], "project_ids": sorted(selected)})
+    progress = saved_map(state[LIST_PROGRESS_STATE], PROJECTS_STATE)
+    state[LIST_PROGRESS_STATE].pop(PROJECTS_STATE, None)
+    # The rows an interrupted read wrote are known rows whether or not that read is continued, so one of them
+    # that is gone can still be marked deleted
+    known = {**saved, **saved_map(progress, "current")}
+    if progress.get("filter") != list_filter:
+        progress = {}
+
+    def fetch_page(cursor):
+        return neon_client.fetch_projects_page(client, settings["org_id"], cursor)
+
+    page, resumed = neon_client.fetch_from_saved_cursor(
+        fetch_page, _saved_cursor(progress), "projects"
+    )
+    if not resumed:
+        progress = {}
+    current = dict(saved_map(progress, "current"))
     # Projects the organization still has that project_ids leaves out keep their saved fingerprint untouched
-    unselected = {}
-    project_ids = []
-    unavailable = set()
-    cursor = None
+    unselected = dict(saved_map(progress, "unselected"))
+    project_ids = [
+        project_id for project_id in progress.get("project_ids") or [] if project_id in current
+    ]
+    unavailable = {str(project_id) for project_id in progress.get("unavailable") or []}
     while True:
-        raws, next_cursor, page_unavailable = neon_client.fetch_projects_page(
-            client, settings["org_id"], cursor
-        )
+        raws, next_cursor, page_unavailable = page
         unavailable.update(page_unavailable)
         rows = [build_project_row(raw, issues) for raw in raws]
         if selected:
             unselected.update(
                 {
-                    row["id"]: saved[row["id"]]
+                    row["id"]: known[row["id"]]
                     for row in rows
-                    if row["id"] not in selected and row["id"] in saved
+                    if row["id"] not in selected and row["id"] in known
                 }
             )
             rows = [row for row in rows if row["id"] in selected]
-        write_changed_rows(PROJECTS_TABLE, rows, saved, current, counts)
+        write_changed_rows(PROJECTS_TABLE, rows, known, current, counts)
         project_ids = project_ids + [row["id"] for row in rows]
         if next_cursor is None:
             break
-        cursor = next_cursor
+        # The page position is saved with the rows read so far, so an interrupted sync continues from this page
+        state[LIST_PROGRESS_STATE][PROJECTS_STATE] = {
+            "filter": list_filter,
+            "cursor": next_cursor,
+            "current": current,
+            "unselected": unselected,
+            "project_ids": project_ids,
+            "unavailable": sorted(unavailable),
+        }
+        save_state(state, issues)
+        page = fetch_page(next_cursor)
+    state[LIST_PROGRESS_STATE].pop(PROJECTS_STATE, None)
 
     # A configured project the API timed out on is reported as unread below, not as missing
     missing = [
@@ -160,16 +214,23 @@ def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts
         # nothing about which projects are gone
         message = (
             f"The API could not read {len(unavailable)} project(s) in time. They are not synced, no project is "
-            "marked deleted on this sync, and the next sync reads again the consumption that is requested by "
-            "project."
+            "marked deleted on this sync, and the next sync reads branch usage again for the same range."
         )
         log.warning(message)
         op.warning(message)
-        state[PROJECTS_STATE] = {**saved, **current}
+        state[PROJECTS_STATE] = {**known, **current}
         return project_ids, False
 
-    deleted = sorted(set(saved) - set(current) - set(unselected))
-    delete_missing_rows(PROJECTS_TABLE, saved, {**current, **unselected}, counts)
+    if resumed:
+        # The pages come from two syncs, so a project missing from them is not proven gone, and a project
+        # created since the first of them may be missing. The next sync reads the whole list and marks deleted
+        # what it no longer holds. The list is reported as incomplete, which holds the position of the usage
+        # that is requested for the listed projects.
+        state[PROJECTS_STATE] = {**known, **current}
+        return project_ids, False
+
+    deleted = sorted(set(known) - set(current) - set(unselected))
+    delete_missing_rows(PROJECTS_TABLE, known, {**current, **unselected}, counts)
     for project_id in deleted:
         forget_project(project_id, state, counts)
     state[PROJECTS_STATE] = {**current, **unselected}
@@ -183,21 +244,58 @@ def sync_branches(client, project_id: str, state: dict, issues: RowIssues, count
     Args:
         client: the paced session
         project_id: the project id
-        state: the sync state, updated in place once the whole list is read
+        state: the sync state, checkpointed after every page but the last
         issues: counts of values the sync could not use
         counts: rows written and deleted per table, updated in place
+
+    Raises:
+        NeonNotFoundError: when the project is gone. The branches already written are kept in the state first,
+            so they are marked deleted with the project.
     """
     saved = saved_map(state[BRANCHES_STATE], project_id)
+    interrupted = branch_list_progress(state)
+    progress = saved_map(interrupted, project_id)
+    interrupted.pop(project_id, None)
+
+    def fetch_page(cursor):
+        return neon_client.fetch_branches_page(client, project_id, cursor)
+
+    # The branches an interrupted read wrote are known rows whether or not that read is continued, so one of
+    # them that is gone can still be marked deleted
+    known = {**saved, **saved_map(progress, "current")}
     current = {}
-    cursor = None
-    while True:
-        raws, next_cursor = neon_client.fetch_branches_page(client, project_id, cursor)
-        rows = [build_branch_row(raw, project_id, issues) for raw in raws]
-        write_changed_rows(BRANCHES_TABLE, rows, saved, current, counts)
-        if next_cursor is None:
-            break
-        cursor = next_cursor
-    delete_missing_rows(BRANCHES_TABLE, saved, current, counts)
+    resumed = False
+    try:
+        page, resumed = neon_client.fetch_from_saved_cursor(
+            fetch_page, _saved_cursor(progress), f"branches of project {project_id}"
+        )
+        if resumed:
+            current = dict(saved_map(progress, "current"))
+        while True:
+            raws, next_cursor = page
+            rows = [build_branch_row(raw, project_id, issues) for raw in raws]
+            write_changed_rows(BRANCHES_TABLE, rows, known, current, counts)
+            if next_cursor is None:
+                break
+            # The page position is saved with the branches read so far, so an interrupted sync continues from
+            # this page
+            interrupted[project_id] = {"cursor": next_cursor, "current": current}
+            save_state(state, issues)
+            page = fetch_page(next_cursor)
+    except neon_client.NeonNotFoundError:
+        # The project was deleted during the read. A branch written by an earlier page is in no saved list
+        # yet, so it is recorded here; otherwise it could never be marked deleted with its project. The list
+        # is incomplete, so nothing is marked deleted from it.
+        interrupted.pop(project_id, None)
+        state[BRANCHES_STATE][project_id] = {**known, **current}
+        raise
+    interrupted.pop(project_id, None)
+    if resumed:
+        # The pages come from two syncs, so a branch missing from them is not proven gone. The next sync
+        # reads the whole list and marks deleted what it no longer holds.
+        state[BRANCHES_STATE][project_id] = {**known, **current}
+        return
+    delete_missing_rows(BRANCHES_TABLE, known, current, counts)
     state[BRANCHES_STATE][project_id] = current
 
 
