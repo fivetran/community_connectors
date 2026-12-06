@@ -47,8 +47,9 @@ __WHOLE_NUMBER_PATTERN = re.compile(r"-?[0-9]+\Z")
 __MIN_LONG = -(2**63)
 __MAX_LONG = 2**63 - 1
 __MILLISECONDS_PER_SECOND = 1000
-# The last millisecond of the year 9999, the latest time a datetime holds
-__MAX_MILLISECONDS = 253_402_300_799_999
+# A creation time is usable from just after 1970 to the start of the year 3000, a range every datetime
+# conversion holds exactly
+__MAX_CREATION_MILLISECONDS = 32_503_680_000_000
 # The fields that together identify one billing charge. Vercel documents no key for a charge row; the first seven
 # were unique across every row of a 45-day read, and RegionId and Tags.ProjectId can be null. ChargeClass keeps a
 # FOCUS correction row apart from the charge it corrects.
@@ -322,11 +323,11 @@ def creation_ms(raw: dict, *fields: str):
         *fields: the fields to try, in order, such as "created" and then "createdAt" for a deployment
 
     Returns:
-        The time in Unix milliseconds, or None when no field holds a whole number inside the calendar
+        The time in Unix milliseconds, or None when no field holds a whole number after 1970 and before 3000
     """
     for field in fields:
         value = as_int(raw.get(field))
-        if value is not None and 0 <= value <= __MAX_MILLISECONDS:
+        if value is not None and 0 < value < __MAX_CREATION_MILLISECONDS:
             return value
     return None
 
@@ -344,10 +345,11 @@ def _creation_timestamp(raw: dict, fields: tuple, issues):
         The UTC timestamp, or None
     """
     milliseconds = creation_ms(raw, *fields)
-    if milliseconds is None:
+    # A field that is present but unusable is counted even when a later field supplies the time
+    present = [field for field in fields if raw.get(field) is not None]
+    if milliseconds is None or creation_ms(raw, present[0]) is None:
         _count(issues)
-        return None
-    return ms_timestamp(milliseconds, issues)
+    return None if milliseconds is None else ms_timestamp(milliseconds, issues)
 
 
 def _mapping(value) -> dict:
