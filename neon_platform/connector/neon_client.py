@@ -502,7 +502,11 @@ def fetch_projects_page(client: NeonClient, org_id: str, cursor=None) -> tuple:
         params["cursor"] = cursor
     body = get_json_with_retry(client, "/projects", params, label)
     rows = rows_from_body(body, "projects", label)
-    unavailable = body.get("unavailable_project_ids") or []
+    # Only a missing or null value means none. Any other value that is not a list is refused below, so a
+    # malformed response is never read as a complete list.
+    unavailable = body.get("unavailable_project_ids")
+    if unavailable is None:
+        unavailable = []
     if not isinstance(unavailable, list):
         raise NeonApiError(f"{label}: unavailable_project_ids is not a list")
     return (
@@ -666,7 +670,11 @@ def fetch_consumption_page(
         delay_seconds=__CONSUMPTION_REQUEST_DELAY_SECONDS,
     )
     entries = rows_from_body(body, scope, label)
-    degraded = body.get("degraded_sources") or []
+    # Only a missing or null value means no source failed. Any other value that is not a list of names is
+    # refused below, so a malformed response never saves the window.
+    degraded = body.get("degraded_sources")
+    if degraded is None:
+        degraded = []
     if not isinstance(degraded, list) or not all(isinstance(source, str) for source in degraded):
         raise NeonApiError(f"{label}: degraded_sources is not a list of names")
     next_cursor = _pagination_value(body, "cursor", label)
