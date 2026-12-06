@@ -36,7 +36,7 @@ from fivetran_connector_sdk import Logging as log
 import vercel_client
 
 # Billing charges, one day at a time
-from billing import OLDEST_DAY, billing_today, sync_billing
+from billing import MAX_HISTORY_DAYS, billing_today, sync_billing
 
 # Deployments and events, newest first
 from history import sync_deployments, sync_events
@@ -70,8 +70,8 @@ __MAX_DEPLOYMENT_HISTORY_DAYS = 3650
 __DEFAULT_DEPLOYMENT_LOOKBACK_HOURS = 24
 __MAX_DEPLOYMENT_LOOKBACK_HOURS = 720
 __DEFAULT_BILLING_HISTORY_DAYS = 90
-# The billing endpoint answers one year at most
-__MAX_BILLING_HISTORY_DAYS = OLDEST_DAY
+# A billing request may span one year at most
+__MAX_BILLING_HISTORY_DAYS = MAX_HISTORY_DAYS
 __DEFAULT_BILLING_LOOKBACK_DAYS = 7
 __MAX_BILLING_LOOKBACK_DAYS = 60
 
@@ -370,7 +370,9 @@ def update(configuration: dict, state: dict):
         now_ms = int(now.timestamp() * 1000)
         sync_deployments(client, settings, state, now_ms, issues, counts)
         sync_events(client, settings, state, now_ms, issues, counts)
-        sync_billing(client, settings, state, now, issues, counts)
+        # Billing is read last, so its days are counted from when it starts, which can be a later day than
+        # the one the sync started on
+        sync_billing(client, settings, state, get_current_time(), issues, counts)
     except (vercel_client.VercelApiError, transforms.RecordLayoutError):
         # Every row written before the failure is in the saved delete-tracking keys, so this checkpoint keeps
         # them: a row written and then deleted at the source before the next complete sync is still marked deleted

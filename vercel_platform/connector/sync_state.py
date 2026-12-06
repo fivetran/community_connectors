@@ -134,7 +134,7 @@ def report_issues(issues: RowIssues):
     if issues.deployment_projects_not_found:
         message = (
             f"Deployments of {issues.deployment_projects_not_found} configured project(s) were not found "
-            "(HTTP 404): the team no longer has the project, or the ID is wrong. Their events were read."
+            "(HTTP 404): the team no longer has the project, or the ID is wrong. Their events are still read."
         )
         log.warning(message)
         op.warning(message)

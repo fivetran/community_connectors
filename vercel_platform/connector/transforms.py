@@ -299,6 +299,10 @@ def ms_timestamp(value, issues=None):
     milliseconds = as_int(value, issues)
     if milliseconds is None:
         return None
+    if milliseconds < 0:
+        # No Vercel record was created before 1970
+        _count(issues)
+        return None
     try:
         moment = datetime.fromtimestamp(milliseconds / __MILLISECONDS_PER_SECOND, tz=timezone.utc)
     except (OverflowError, OSError, ValueError):
