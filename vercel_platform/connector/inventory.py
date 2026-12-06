@@ -204,6 +204,9 @@ def sync_project_domains(client, project_id: str, state: dict, issues, counts: d
             rows, cursor = vercel_client.fetch_project_domains_page(client, project_id, cursor)
             for raw in rows:
                 row = build_project_domain_row(raw, project_id, issues)
+                # The page after a page edge starts with the domains of the edge's millisecond again
+                if row["name"] in current:
+                    continue
                 upsert_row(PROJECT_DOMAIN_TABLE, row, counts)
                 _remember(known, row["name"])
                 current.append(row["name"])

@@ -5,7 +5,9 @@ returns one page and the cursor for the next, or None when the list is complete:
 
 - Projects send pagination.next as a number that goes into from=. Each next page starts with the last record of
   the page before it, so the caller dedupes by id.
-- Project domains, team domains and deployments send pagination.next as milliseconds that go into until=.
+- Project domains, team domains and deployments send pagination.next as milliseconds. The next page is asked
+  for until one millisecond past it, so records created in the same millisecond on both sides of a page edge
+  are all read, and the caller skips the ones it already has.
 - Every one of those sends pagination.next on a full page, including the last one, and the list ends with a
   page that carries no next. A full page without one is refused, because reading it as the end of the list
   would make the records after it look deleted.
@@ -396,6 +398,26 @@ def next_cursor(body: dict, rows: list, page_size: int, cursor, label: str):
     return value
 
 
+def until_param(cursor):
+    """
+    Turn a time cursor into the until value of the next page, one millisecond past the cursor.
+
+    The cursor is the creation time of the last record of the page before. Records created in that same
+    millisecond can sit on both sides of the page edge, so the next page is asked to include that millisecond
+    again, and the caller skips the records it has already read. Nothing is lost whether the endpoint treats
+    until as inclusive or exclusive.
+
+    Args:
+        cursor: pagination.next of the previous page
+
+    Returns:
+        The cursor plus one when it is a whole number, otherwise the cursor unchanged
+    """
+    if isinstance(cursor, int) and not isinstance(cursor, bool):
+        return cursor + 1
+    return cursor
+
+
 def fetch_teams(client: VercelClient) -> list:
     """
     Fetch the teams the token can read. A team-scoped token reads exactly one.
@@ -461,7 +483,7 @@ def fetch_project_domains_page(client: VercelClient, project_id: str, cursor=Non
     label = f"domains of project {project_id}"
     params = {"limit": PAGE_SIZE}
     if cursor is not None:
-        params["until"] = cursor
+        params["until"] = until_param(cursor)
     path = f"/v9/projects/{quote(project_id, safe=__PATH_SAFE_CHARACTERS)}/domains"
     body = get_json(client, path, params, label)
     rows = rows_from_body(body, "domains", label)
@@ -485,7 +507,7 @@ def fetch_domains_page(client: VercelClient, cursor=None) -> tuple:
     label = "team domains"
     params = {"limit": PAGE_SIZE}
     if cursor is not None:
-        params["until"] = cursor
+        params["until"] = until_param(cursor)
     try:
         body = get_json(client, "/v5/domains", params, label)
     except VercelApiError as e:
@@ -512,7 +534,7 @@ def fetch_deployments_page(client: VercelClient, since: int, until=None, project
     label = "deployments" if project_id is None else f"deployments of project {project_id}"
     params = {"limit": PAGE_SIZE, "since": since}
     if until is not None:
-        params["until"] = until
+        params["until"] = until_param(until)
     if project_id is not None:
         params["projectId"] = project_id
     body = get_json(client, "/v7/deployments", params, label)

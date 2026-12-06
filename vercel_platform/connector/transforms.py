@@ -341,7 +341,7 @@ def creation_ms(raw: dict, *fields: str):
     return None
 
 
-def _creation_timestamp(raw: dict, fields: tuple, issues):
+def _creation_timestamp(raw: dict, fields: tuple, issues, created_ms=None):
     """
     Convert a record's creation time for its created_at column. Every record has one, so it is counted when no
     field supplies a usable one, including when the fields are missing or zero.
@@ -350,11 +350,12 @@ def _creation_timestamp(raw: dict, fields: tuple, issues):
         raw: the API record
         fields: the fields to try, in order
         issues: counts of values the sync could not use
+        created_ms: the creation time the caller already read with creation_ms(), or None to read it here
 
     Returns:
         The UTC timestamp, or None
     """
-    milliseconds = creation_ms(raw, *fields)
+    milliseconds = created_ms if created_ms is not None else creation_ms(raw, *fields)
     if milliseconds is None:
         _count(issues)
         return None
@@ -591,7 +592,7 @@ def _first_text(meta: dict, fields: tuple, issues):
     return None
 
 
-def build_deployment_row(raw: dict, issues=None) -> dict:
+def build_deployment_row(raw: dict, issues=None, created_ms=None) -> dict:
     """
     Build a deployment row. Only the creator's id and the commit sha, ref and repository are read; the commit
     author's name, email and login and the commit message are not.
@@ -599,6 +600,7 @@ def build_deployment_row(raw: dict, issues=None) -> dict:
     Args:
         raw: a deployment from /v7/deployments
         issues: counts of values the sync could not use
+        created_ms: its creation time when the caller already read it, which saves reading it twice
 
     Returns:
         The row
@@ -625,14 +627,14 @@ def build_deployment_row(raw: dict, issues=None) -> dict:
                 column: _first_text(meta, fields, issues)
                 for column, fields in __COMMIT_FIELDS.items()
             },
-            "created_at": _creation_timestamp(raw, ("created", "createdAt"), issues),
+            "created_at": _creation_timestamp(raw, ("created", "createdAt"), issues, created_ms),
             "building_at": ms_timestamp(raw.get("buildingAt"), issues),
             "ready_at": ms_timestamp(raw.get("ready"), issues),
         },
     )
 
 
-def build_event_row(raw: dict, include_text: bool, issues=None) -> dict:
+def build_event_row(raw: dict, include_text: bool, issues=None, created_ms=None) -> dict:
     """
     Build an event row. The user and principal objects carry emails and usernames, so only their ids are read.
 
@@ -640,6 +642,7 @@ def build_event_row(raw: dict, include_text: bool, issues=None) -> dict:
         raw: an event from /v3/events
         include_text: whether to keep the event's text, which names people, projects and URLs
         issues: counts of values the sync could not use
+        created_ms: its creation time when the caller already read it, which saves reading it twice
 
     Returns:
         The row
@@ -652,7 +655,7 @@ def build_event_row(raw: dict, include_text: bool, issues=None) -> dict:
             "user_id": as_str(raw.get("userId"), issues),
             "principal_id": as_str(raw.get("principalId"), issues),
             "text": as_str(raw.get("text"), issues) if include_text else None,
-            "created_at": _creation_timestamp(raw, ("createdAt",), issues),
+            "created_at": _creation_timestamp(raw, ("createdAt",), issues, created_ms),
         },
     )
 

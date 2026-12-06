@@ -133,12 +133,16 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                 break
             created = [creation_ms(raw, "created", "createdAt") for raw in rows]
             rows_read += len(rows)
+            edge_ids = window.get("edge_ids") or []
             for raw, created_at in zip(rows, created):
                 # A creation time after the sync started never becomes the saved position, so one bad
                 # value cannot stop later deployments from being read
                 if created_at is not None:
                     window["newest"] = max(window["newest"], min(created_at, now_ms))
-                upsert_row(DEPLOYMENT_TABLE, build_deployment_row(raw, issues), counts)
+                # A page starts with the deployments of the previous page edge's millisecond again
+                if raw.get("uid") in edge_ids:
+                    continue
+                upsert_row(DEPLOYMENT_TABLE, build_deployment_row(raw, issues, created_at), counts)
             if next_until is None:
                 if rows_read and not window["newest"]:
                     # A first window whose deployments have no usable time means the API changed how it
@@ -156,6 +160,12 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                 save_state(state, issues)
                 break
             window["until"] = next_until
+            # The deployments of the edge's millisecond, which the next page returns again
+            window["edge_ids"] = [
+                raw.get("uid")
+                for raw, created_at in zip(rows, created)
+                if created_at == next_until
+            ]
             save_state(state, issues)
 
 
@@ -228,7 +238,7 @@ def sync_events(client, settings: dict, state: dict, now_ms: int, issues: RowIss
                     continue
                 upsert_row(
                     EVENT_TABLE,
-                    build_event_row(raw, settings["include_event_text"], issues),
+                    build_event_row(raw, settings["include_event_text"], issues, created_at),
                     counts,
                 )
             if not full:
