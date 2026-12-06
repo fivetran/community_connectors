@@ -107,7 +107,7 @@ def report_issues(issues: RowIssues):
         issues: counts of values and projects the sync could not use
     """
     if issues.unusable_values:
-        message = f"Wrote null for {issues.unusable_values} value(s) the API sent in an unexpected type or out of range."
+        message = f"Wrote null for {issues.unusable_values} value(s) the API sent missing, in an unexpected type or out of range."
         log.warning(message)
         op.warning(message)
     if issues.projects_not_found:

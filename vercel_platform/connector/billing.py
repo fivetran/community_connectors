@@ -31,7 +31,7 @@ from transforms import RowIssues, build_billing_charge_row
 BILLING_TIME_ZONE = ZoneInfo("America/Los_Angeles")
 # The API returns rows dated up to this many days after today
 DAYS_AFTER_TODAY = 2
-# The largest billing_history_days: a request may span at most one year
+# The largest billing_history_days, one year
 MAX_HISTORY_DAYS = 365
 
 

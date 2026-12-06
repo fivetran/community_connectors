@@ -47,6 +47,8 @@ __WHOLE_NUMBER_PATTERN = re.compile(r"-?[0-9]+\Z")
 __MIN_LONG = -(2**63)
 __MAX_LONG = 2**63 - 1
 __MILLISECONDS_PER_SECOND = 1000
+# The last millisecond of the year 9999, the latest time a datetime holds
+__MAX_MILLISECONDS = 253_402_300_799_999
 # The fields that together identify one billing charge. Vercel documents no key for a charge row; the first seven
 # were unique across every row of a 45-day read, and RegionId and Tags.ProjectId can be null. ChargeClass keeps a
 # FOCUS correction row apart from the charge it corrects.
@@ -309,6 +311,43 @@ def ms_timestamp(value, issues=None):
         _count(issues)
         return None
     return _format(moment)
+
+
+def creation_ms(raw: dict, *fields: str):
+    """
+    Read a record's creation time from the first of several fields that holds a usable one.
+
+    Args:
+        raw: the API record
+        *fields: the fields to try, in order, such as "created" and then "createdAt" for a deployment
+
+    Returns:
+        The time in Unix milliseconds, or None when no field holds a whole number inside the calendar
+    """
+    for field in fields:
+        value = as_int(raw.get(field))
+        if value is not None and 0 <= value <= __MAX_MILLISECONDS:
+            return value
+    return None
+
+
+def _creation_timestamp(raw: dict, fields: tuple, issues):
+    """
+    Convert a record's creation time for its created_at column, counting it when none is usable.
+
+    Args:
+        raw: the API record
+        fields: the fields to try, in order
+        issues: counts of values the sync could not use
+
+    Returns:
+        The UTC timestamp, or None
+    """
+    milliseconds = creation_ms(raw, *fields)
+    if milliseconds is None:
+        _count(issues)
+        return None
+    return ms_timestamp(milliseconds, issues)
 
 
 def _mapping(value) -> dict:
@@ -575,7 +614,7 @@ def build_deployment_row(raw: dict, issues=None) -> dict:
                 column: _first_text(meta, fields, issues)
                 for column, fields in __COMMIT_FIELDS.items()
             },
-            "created_at": ms_timestamp(raw.get("created", raw.get("createdAt")), issues),
+            "created_at": _creation_timestamp(raw, ("created", "createdAt"), issues),
             "building_at": ms_timestamp(raw.get("buildingAt"), issues),
             "ready_at": ms_timestamp(raw.get("ready"), issues),
         },
@@ -602,7 +641,7 @@ def build_event_row(raw: dict, include_text: bool, issues=None) -> dict:
             "user_id": as_str(raw.get("userId"), issues),
             "principal_id": as_str(raw.get("principalId"), issues),
             "text": as_str(raw.get("text"), issues) if include_text else None,
-            "created_at": ms_timestamp(raw.get("createdAt"), issues),
+            "created_at": _creation_timestamp(raw, ("createdAt",), issues),
         },
     )
 

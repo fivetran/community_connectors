@@ -26,15 +26,13 @@ from vercel_tables import DEPLOYMENT_TABLE, EVENT_TABLE
 from transforms import (
     RecordLayoutError,
     RowIssues,
-    as_int,
     build_deployment_row,
     build_event_row,
+    creation_ms,
 )
 
 __MILLISECONDS_PER_HOUR = 3_600_000
 __MILLISECONDS_PER_DAY = 86_400_000
-# The last millisecond of the year 9999, the latest time a datetime holds
-__MAX_MILLISECONDS = 253_402_300_799_999
 # The scope key of a window that covers every project of the team
 ALL_PROJECTS = "*"
 
@@ -83,31 +81,6 @@ def _entry(state: dict, section: str, scope: str) -> dict:
     return state[section][scope]
 
 
-def _created(raw: dict, *fields: str, issues=None):
-    """
-    Read the creation time a record is paged by.
-
-    Args:
-        raw: the API record
-        *fields: the fields to try, in order, such as "created" and then "createdAt" for a deployment
-        issues: counts of values the sync could not use, which a missing time is added to
-
-    Returns:
-        The time in Unix milliseconds from the first field that is set, or None when it is missing, not a whole
-        number, or outside the calendar. The row is still written, with a null time that its builder counts.
-    """
-    value = next((raw.get(field) for field in fields if raw.get(field) is not None), None)
-    if value is None:
-        # The row builder writes null without counting a missing value, so it is counted here
-        if issues is not None:
-            issues.unusable_values += 1
-        return None
-    value = as_int(value)
-    if value is None or not 0 <= value <= __MAX_MILLISECONDS:
-        return None
-    return value
-
-
 def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: RowIssues, counts):
     """
     Read every scope's deployment window and write the deployments in it.
@@ -133,7 +106,7 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
             window = {"since": since, "until": None, "newest": newest}
             entry["window"] = window
         project_id = None if scope == ALL_PROJECTS else scope
-        rows_read = 0
+        rows_read = usable_read = 0
         while True:
             try:
                 rows, next_until = vercel_client.fetch_deployments_page(
@@ -143,16 +116,15 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                 if project_id is None:
                     raise
                 # The endpoint answers 404 for a project the team no longer has, or an ID that is wrong. The
-                # project's events are still read, and the next sync asks again from the newest deployment
-                # already read.
+                # project's events are still read. The saved position does not move: pages are newest first,
+                # so the newest time read so far would skip the older pages not yet read.
                 issues.deployment_projects_not_found += 1
-                if window["newest"]:
-                    entry["newest"] = window["newest"]
                 entry.pop("window")
                 save_state(state, issues)
                 break
-            created = [_created(raw, "created", "createdAt", issues=issues) for raw in rows]
+            created = [creation_ms(raw, "created", "createdAt") for raw in rows]
             rows_read += len(rows)
+            usable_read += sum(1 for created_at in created if created_at is not None)
             for raw, created_at in zip(rows, created):
                 # A creation time after the sync started never becomes the saved position, so one bad
                 # value cannot stop later deployments from being read
@@ -160,7 +132,7 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                     window["newest"] = max(window["newest"], min(created_at, now_ms))
                 upsert_row(DEPLOYMENT_TABLE, build_deployment_row(raw, issues), counts)
             if next_until is None:
-                if rows_read and not window["newest"]:
+                if rows_read and not usable_read:
                     # Deployments without one usable time means the API changed how it sends them;
                     # carrying on would read the whole history window again on every sync
                     raise RecordLayoutError(
@@ -217,7 +189,7 @@ def sync_events(client, settings: dict, state: dict, now_ms: int, issues: RowIss
             rows = vercel_client.fetch_events_page(
                 client, window["since"], until, project_id, limit
             )
-            created = [_created(raw, "createdAt", issues=issues) for raw in rows]
+            created = [creation_ms(raw, "createdAt") for raw in rows]
             usable = [created_at for created_at in created if created_at is not None]
             full = len(rows) >= limit
             if full and not usable:
