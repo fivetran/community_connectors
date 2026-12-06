@@ -1,0 +1,124 @@
+"""Sync state for the Vercel Platform connector: the state keys, and the one place a checkpoint is written.
+
+The state holds one dictionary per key. Every checkpoint writes the whole state, so no checkpoint can drop a key.
+
+KNOWN_STATE holds the keys of every row a delete-tracked table has written and not yet marked deleted. A key is
+added the moment its row is upserted, before the next checkpoint, so a sync that fails partway still remembers
+every row it wrote. A key leaves only when its row is marked deleted after a complete list.
+"""
+
+# For enabling Logs in your connector code
+from fivetran_connector_sdk import Logging as log
+
+# For supporting Data operations like upsert(), update(), delete() and checkpoint()
+from fivetran_connector_sdk import Operations as op
+
+# Counts of values and projects a sync could not use
+from transforms import RowIssues
+
+# State keys. Each holds a dictionary, and every checkpoint writes the whole state.
+KNOWN_STATE = "known"
+LIST_PROGRESS_STATE = "list_progress"
+DEPLOYMENTS_STATE = "deployments"
+EVENTS_STATE = "events"
+BILLING_STATE = "billing"
+__STATE_KEYS = (
+    KNOWN_STATE,
+    LIST_PROGRESS_STATE,
+    DEPLOYMENTS_STATE,
+    EVENTS_STATE,
+    BILLING_STATE,
+)
+
+
+def prepare_state(state: dict):
+    """
+    Make sure every state key holds a dictionary, in place. The state is empty on the first sync.
+
+    Args:
+        state: the state from the previous sync
+    """
+    for key in __STATE_KEYS:
+        if not isinstance(state.get(key), dict):
+            state[key] = {}
+
+
+def known_keys(state: dict, table: str, scope=None) -> list:
+    """
+    Read the saved keys of one delete-tracked table, or of one project's rows in it.
+
+    Args:
+        state: the sync state
+        table: the destination table
+        scope: a project id for a table tracked per project, or None for a table tracked as a whole
+
+    Returns:
+        The list held in the state, created when it is missing, so adding to it changes the state
+    """
+    section = state[KNOWN_STATE]
+    if scope is None:
+        if not isinstance(section.get(table), list):
+            section[table] = []
+        return section[table]
+    if not isinstance(section.get(table), dict):
+        section[table] = {}
+    by_scope = section[table]
+    if not isinstance(by_scope.get(scope), list):
+        by_scope[scope] = []
+    return by_scope[scope]
+
+
+def forget_scope(state: dict, table: str, scope: str):
+    """
+    Drop the saved keys of one project's rows in a table tracked per project.
+
+    Args:
+        state: the sync state
+        table: the destination table
+        scope: the project id
+    """
+    section = state[KNOWN_STATE].get(table)
+    if isinstance(section, dict):
+        section.pop(scope, None)
+
+
+def report_issues(issues: RowIssues):
+    """
+    Report what the sync could not use since the last checkpoint, in the connector log and on the Fivetran
+    dashboard, then reset the counts.
+
+    Args:
+        issues: counts of values and projects the sync could not use
+    """
+    if issues.unusable_values:
+        message = f"Wrote null for {issues.unusable_values} value(s) the API sent in an unexpected type or out of range."
+        log.warning(message)
+        op.warning(message)
+    if issues.projects_not_found:
+        message = (
+            f"Skipped the domains of {issues.projects_not_found} project(s) the API listed and then reported "
+            "as not found. The next sync reads the project list again."
+        )
+        log.warning(message)
+        op.warning(message)
+    issues.clear()
+
+
+def save_state(state: dict, issues: RowIssues):
+    """
+    Report the issues of the rows this checkpoint commits, then checkpoint the whole state.
+
+    Args:
+        state: the sync state, which always holds every state key
+        issues: counts of values and projects the sync could not use
+    """
+    # Warnings are sent with the checkpoint that commits their rows, so a later failure cannot lose them
+    report_issues(issues)
+
+    # Save the progress by checkpointing the state. This is important for ensuring that the sync process can resume
+    # from the correct position in case of next sync or interruptions.
+    # You should checkpoint even if you are not using incremental sync, as it tells Fivetran it is safe to write to destination.
+    # For large datasets, checkpoint regularly (e.g., every N records) not only at the end.
+    # Learn more about how and where to checkpoint by reading our best practices documentation
+    # (https://fivetran.com/docs/connector-sdk/best-practices#optimizingperformancewhenhandlinglargedatasets).
+    op.checkpoint(state=state)

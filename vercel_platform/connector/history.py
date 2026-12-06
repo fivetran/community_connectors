@@ -1,0 +1,233 @@
+"""Deployments and events: read newest first, in a window that ends at the newest record already synced.
+
+Each read covers one window. Its position is checkpointed after every page, and the saved newest time advances
+only after the window's last page, so a sync that stops midway continues from the next page of the same window.
+With project_ids set, each configured project is read with its own window, whether or not it is still in the
+project list, so the history of a deleted project is still read.
+
+Deployments have no update time, and their state changes after they are created, so each window starts
+deployment_lookback_hours before the newest deployment already synced and those deployments are written again.
+Events do not change, so their window starts at the newest event already synced.
+"""
+
+# For formatting event times as the ISO 8601 text the events endpoint requires
+from datetime import datetime, timezone
+
+# The paced, retrying client for the Vercel REST API
+import vercel_client
+
+# For supporting Data operations like upsert(), update(), delete() and checkpoint()
+from fivetran_connector_sdk import Operations as op
+
+# The state keys and the checkpoint
+from sync_state import DEPLOYMENTS_STATE, EVENTS_STATE, save_state
+
+# Destination table names
+from vercel_tables import DEPLOYMENT_TABLE, EVENT_TABLE
+
+# Row building, and the error for a record that cannot be keyed or placed in time
+from transforms import (
+    RecordLayoutError,
+    RowIssues,
+    as_int,
+    build_deployment_row,
+    build_event_row,
+)
+
+__MILLISECONDS_PER_HOUR = 3_600_000
+__MILLISECONDS_PER_DAY = 86_400_000
+# The scope key of a window that covers every project of the team
+ALL_PROJECTS = "*"
+
+
+def iso_milliseconds(milliseconds: int) -> str:
+    """
+    Format a Unix time in milliseconds as ISO 8601 UTC text with milliseconds.
+
+    Args:
+        milliseconds: the time
+
+    Returns:
+        Text such as 2026-01-15T08:30:00.123Z
+    """
+    moment = datetime.fromtimestamp(milliseconds / 1000, tz=timezone.utc)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{milliseconds % 1000:03d}Z"
+
+
+def scopes(settings: dict) -> list:
+    """
+    List the windows a history table is read in.
+
+    Args:
+        settings: the parsed configuration
+
+    Returns:
+        The configured project ids, or the single scope that covers the whole team
+    """
+    return list(settings["project_ids"]) or [ALL_PROJECTS]
+
+
+def _entry(state: dict, section: str, scope: str) -> dict:
+    """
+    Read the saved position of one scope of a history table.
+
+    Args:
+        state: the sync state
+        section: DEPLOYMENTS_STATE or EVENTS_STATE
+        scope: a project id or ALL_PROJECTS
+
+    Returns:
+        The dictionary held in the state, created when it is missing
+    """
+    if not isinstance(state[section].get(scope), dict):
+        state[section][scope] = {}
+    return state[section][scope]
+
+
+def _created(raw: dict, field: str, what: str) -> int:
+    """
+    Read the creation time a record is paged by.
+
+    Args:
+        raw: the API record
+        field: "created" for a deployment, "createdAt" for an event
+        what: the kind of record, for the error message
+
+    Returns:
+        The time in Unix milliseconds
+
+    Raises:
+        RecordLayoutError: if the time is missing or not a whole number, because paging past it is impossible
+    """
+    value = as_int(raw.get(field))
+    if value is None:
+        raise RecordLayoutError(f"The API returned {what} without a usable {field}")
+    return value
+
+
+def _upsert(table: str, row: dict, counts: dict):
+    """
+    Upsert one row and count it.
+
+    Args:
+        table: the destination table
+        row: the row
+        counts: rows written per table, updated in place
+    """
+    # The 'upsert' operation is used to insert or update data in the destination table.
+    # The first argument is the name of the destination table.
+    # The second argument is a dictionary containing the record to be upserted.
+    op.upsert(table=table, data=row)
+    counts[table] = counts.get(table, 0) + 1
+
+
+def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: RowIssues, counts):
+    """
+    Read every scope's deployment window and write the deployments in it.
+
+    Args:
+        client: the paced session
+        settings: the parsed configuration
+        state: the sync state, checkpointed after every page
+        now_ms: the time the sync started, in Unix milliseconds
+        issues: counts of values the sync could not use
+        counts: rows written per table, updated in place
+    """
+    for scope in scopes(settings):
+        entry = _entry(state, DEPLOYMENTS_STATE, scope)
+        window = entry.get("window")
+        if not isinstance(window, dict) or not isinstance(window.get("since"), int):
+            newest = entry.get("newest")
+            if isinstance(newest, int):
+                since = newest - settings["deployment_lookback_hours"] * __MILLISECONDS_PER_HOUR
+            else:
+                since = now_ms - settings["deployment_history_days"] * __MILLISECONDS_PER_DAY
+                newest = 0
+            window = {"since": since, "until": None, "newest": newest}
+            entry["window"] = window
+        project_id = None if scope == ALL_PROJECTS else scope
+        while True:
+            rows, next_until = vercel_client.fetch_deployments_page(
+                client, window["since"], window["until"], project_id
+            )
+            for raw in rows:
+                window["newest"] = max(window["newest"], _created(raw, "created", "a deployment"))
+                _upsert(DEPLOYMENT_TABLE, build_deployment_row(raw, issues), counts)
+            if next_until is None:
+                entry["newest"] = window["newest"]
+                entry.pop("window")
+                save_state(state, issues)
+                break
+            window["until"] = next_until
+            save_state(state, issues)
+
+
+def sync_events(client, settings: dict, state: dict, issues: RowIssues, counts):
+    """
+    Read every scope's event window and write the events in it.
+
+    The endpoint sends no cursor. Each next page is requested with until one millisecond after the oldest event of
+    the page before, so events that share that millisecond are read again on the next page, and the ones already
+    written are skipped by id.
+
+    Args:
+        client: the paced session
+        settings: the parsed configuration
+        state: the sync state, checkpointed after every page
+        issues: counts of values the sync could not use
+        counts: rows written per table, updated in place
+
+    Raises:
+        VercelApiError: if a full page of events all share one millisecond, which no until value can page past
+    """
+    for scope in scopes(settings):
+        entry = _entry(state, EVENTS_STATE, scope)
+        window = entry.get("window")
+        if not isinstance(window, dict) or not isinstance(window.get("boundary_ids"), list):
+            newest = entry.get("newest")
+            window = {
+                "since": iso_milliseconds(newest) if isinstance(newest, int) else None,
+                "until": None,
+                "boundary_ids": [],
+                "newest": newest if isinstance(newest, int) else 0,
+            }
+            entry["window"] = window
+        project_id = None if scope == ALL_PROJECTS else scope
+        limit = vercel_client.EVENT_PAGE_SIZE
+        while True:
+            until = None if window["until"] is None else iso_milliseconds(window["until"])
+            rows = vercel_client.fetch_events_page(
+                client, window["since"], until, project_id, limit
+            )
+            created = [_created(raw, "createdAt", "an event") for raw in rows]
+            full = len(rows) >= limit
+            if full and len(set(created)) == 1:
+                # until cannot move past this millisecond, so the same page is read again with the largest
+                # limit the endpoint accepts, which reaches past the millisecond unless it holds more events
+                if limit >= vercel_client.EVENT_MAX_PAGE_SIZE:
+                    raise vercel_client.VercelApiError(
+                        f"events: {len(rows)} events share one millisecond, so the rest cannot be paged past"
+                    )
+                limit = vercel_client.EVENT_MAX_PAGE_SIZE
+                continue
+            for raw, created_at in zip(rows, created):
+                window["newest"] = max(window["newest"], created_at)
+                if raw.get("id") in window["boundary_ids"]:
+                    continue
+                _upsert(
+                    EVENT_TABLE,
+                    build_event_row(raw, settings["include_event_text"], issues),
+                    counts,
+                )
+            if not full:
+                entry["newest"] = window["newest"]
+                entry.pop("window")
+                save_state(state, issues)
+                break
+            oldest = min(created)
+            limit = vercel_client.EVENT_PAGE_SIZE
+            window["until"] = oldest + 1
+            window["boundary_ids"] = [
+                raw.get("id") for raw, created_at in zip(rows, created) if created_at == oldest
+            ]
+            save_state(state, issues)

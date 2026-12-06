@@ -1,0 +1,419 @@
+"""The team, its projects with their cron jobs and domains, and the team's domains.
+
+These lists are read in full on every sync. A row the connector wrote is marked deleted once a complete list no
+longer holds it. A list is complete when one sync read every page of it: the project list and the team domain
+list are checkpointed after every page, and a sync that continues an interrupted list writes rows but marks none
+deleted, because its pages come from two different moments.
+"""
+
+# The paced, retrying client for the Vercel REST API
+import vercel_client
+
+# For enabling Logs in your connector code
+from fivetran_connector_sdk import Logging as log
+
+# For supporting Data operations like upsert(), update(), delete() and checkpoint()
+from fivetran_connector_sdk import Operations as op
+
+# The state keys, the delete-tracking key lists and the checkpoint
+from sync_state import LIST_PROGRESS_STATE, forget_scope, known_keys, save_state
+
+# Destination table names
+from vercel_tables import (
+    DOMAIN_TABLE,
+    PROJECT_CRON_JOB_TABLE,
+    PROJECT_DOMAIN_TABLE,
+    PROJECT_TABLE,
+    TEAM_TABLE,
+)
+
+# Row building
+from transforms import (
+    RowIssues,
+    build_cron_job_rows,
+    build_domain_row,
+    build_project_domain_row,
+    build_project_row,
+    build_team_row,
+)
+
+# Joins the path and schedule of a cron job into one saved key; it cannot occur in either
+__KEY_SEPARATOR = "\x1f"
+# The statuses that mean the API refused a saved page cursor as sent
+__REFUSED_CURSOR_STATUSES = (400, 404, 410, 422)
+
+
+def _upsert(table: str, row: dict, counts: dict):
+    """
+    Upsert one row and count it.
+
+    Args:
+        table: the destination table
+        row: the row
+        counts: rows written per table, updated in place
+    """
+    # The 'upsert' operation is used to insert or update data in the destination table.
+    # The first argument is the name of the destination table.
+    # The second argument is a dictionary containing the record to be upserted.
+    op.upsert(table=table, data=row)
+    counts[table] = counts.get(table, 0) + 1
+
+
+def _delete(table: str, keys: dict, counts: dict):
+    """
+    Mark one row deleted and count it.
+
+    Args:
+        table: the destination table
+        keys: the row's primary key
+        counts: rows deleted per table, updated in place under "<table> deleted"
+    """
+    # The 'delete' operation marks a row as deleted in the destination table.
+    # The first argument is the name of the destination table.
+    # The second argument is a dictionary containing the primary key of the row.
+    op.delete(table=table, keys=keys)
+    counts[f"{table} deleted"] = counts.get(f"{table} deleted", 0) + 1
+
+
+def _remember(known: list, key: str):
+    """
+    Add a key to a saved key list, in place, once.
+
+    Args:
+        known: the saved keys of a table, held in the state
+        key: the key of a row just upserted
+    """
+    if key not in known:
+        known.append(key)
+
+
+def _cron_key(row: dict) -> str:
+    """
+    Join a cron job row's path and schedule into its saved key.
+
+    Args:
+        row: a project_cron_job row
+
+    Returns:
+        The saved key
+    """
+    return f"{row['path']}{__KEY_SEPARATOR}{row['schedule']}"
+
+
+def _delete_cron(project_id: str, key: str, counts: dict):
+    """
+    Mark one cron job deleted from its saved key.
+
+    Args:
+        project_id: the project the cron job belonged to
+        key: the saved key, path and schedule joined
+        counts: rows deleted per table, updated in place
+    """
+    path, _, schedule = key.partition(__KEY_SEPARATOR)
+    _delete(
+        PROJECT_CRON_JOB_TABLE,
+        {"project_id": project_id, "path": path, "schedule": schedule},
+        counts,
+    )
+
+
+def read_team(client, settings: dict) -> dict:
+    """
+    Read the team the connection syncs.
+
+    Args:
+        client: the paced session
+        settings: the parsed configuration
+
+    Returns:
+        The team record
+
+    Raises:
+        VercelAccessError: if the token cannot read the team
+        VercelApiError: if the token reads no team or several and no team_id is configured
+    """
+    try:
+        if settings["team_id"]:
+            return vercel_client.fetch_team(client, settings["team_id"])
+        teams = vercel_client.fetch_teams(client)
+    except vercel_client.VercelApiError as e:
+        if e.status_code == 403:
+            raise vercel_client.VercelAccessError(
+                f"The token cannot read the team ({e}). Create a token scoped to the whole team, not to "
+                "one project."
+            ) from e
+        raise
+    if len(teams) != 1:
+        raise vercel_client.VercelApiError(
+            f"The token reads {len(teams)} teams; set team_id to the team this connection syncs"
+        )
+    return teams[0]
+
+
+def sync_team(client, settings: dict, issues: RowIssues, counts: dict):
+    """
+    Read the team the connection syncs and write its row.
+
+    Args:
+        client: the paced session
+        settings: the parsed configuration
+        issues: counts of values the sync could not use
+        counts: rows written per table, updated in place
+    """
+    _upsert(TEAM_TABLE, build_team_row(read_team(client, settings), issues), counts)
+
+
+def sync_cron_jobs(raw_project: dict, project_id: str, state: dict, issues, counts: dict):
+    """
+    Write a project's cron jobs and mark deleted the ones its definitions no longer hold. The definitions come
+    inside the project record, so every read of the project is a complete list of them.
+
+    Args:
+        raw_project: the project as the project list returned it
+        project_id: the project id
+        state: the sync state, updated in place
+        issues: counts of values the sync could not use
+        counts: rows written and deleted per table, updated in place
+    """
+    known = known_keys(state, PROJECT_CRON_JOB_TABLE, project_id)
+    current = []
+    for row in build_cron_job_rows(raw_project, issues):
+        _upsert(PROJECT_CRON_JOB_TABLE, row, counts)
+        key = _cron_key(row)
+        _remember(known, key)
+        current.append(key)
+    for key in [key for key in known if key not in current]:
+        _delete_cron(project_id, key, counts)
+    known[:] = current
+
+
+def sync_project_domains(client, project_id: str, state: dict, issues, counts: dict):
+    """
+    Write a project's domains and, once every page is read, mark deleted the ones the list no longer holds.
+
+    A project deleted after the project list was read answers HTTP 404. Its domains are skipped and counted for a
+    dashboard warning, and the keys of any domain already written stay saved, so the next sync marks them
+    deleted when the project list no longer holds the project.
+
+    Args:
+        client: the paced session
+        project_id: the project id
+        state: the sync state, updated in place
+        issues: counts of values and projects the sync could not use
+        counts: rows written and deleted per table, updated in place
+    """
+    known = known_keys(state, PROJECT_DOMAIN_TABLE, project_id)
+    current = []
+    cursor = None
+    try:
+        while True:
+            rows, cursor = vercel_client.fetch_project_domains_page(client, project_id, cursor)
+            for raw in rows:
+                row = build_project_domain_row(raw, project_id, issues)
+                _upsert(PROJECT_DOMAIN_TABLE, row, counts)
+                _remember(known, row["name"])
+                current.append(row["name"])
+            if cursor is None:
+                break
+    except vercel_client.VercelNotFoundError:
+        log.warning(
+            f"Project {project_id} was listed and then not found; its domains were skipped"
+        )
+        issues.projects_not_found += 1
+        return
+    for name in [name for name in known if name not in current]:
+        _delete(PROJECT_DOMAIN_TABLE, {"project_id": project_id, "name": name}, counts)
+    known[:] = current
+
+
+def forget_project(project_id: str, state: dict, counts: dict, mark_deleted: bool):
+    """
+    Drop a project from the saved keys, and mark its rows deleted when the team no longer has it.
+
+    Args:
+        project_id: the project id
+        state: the sync state, updated in place
+        counts: rows deleted per table, updated in place
+        mark_deleted: True when a complete project list no longer holds the project; False when it is still
+            listed and the configuration no longer selects it, so its rows stay as they are
+    """
+    if mark_deleted:
+        _delete(PROJECT_TABLE, {"id": project_id}, counts)
+        for key in known_keys(state, PROJECT_CRON_JOB_TABLE, project_id):
+            _delete_cron(project_id, key, counts)
+        for name in known_keys(state, PROJECT_DOMAIN_TABLE, project_id):
+            _delete(PROJECT_DOMAIN_TABLE, {"project_id": project_id, "name": name}, counts)
+    forget_scope(state, PROJECT_CRON_JOB_TABLE, project_id)
+    forget_scope(state, PROJECT_DOMAIN_TABLE, project_id)
+    known = known_keys(state, PROJECT_TABLE)
+    if project_id in known:
+        known.remove(project_id)
+
+
+def _saved_progress(state: dict, table: str, list_filter: str) -> dict:
+    """
+    Read the page position of an interrupted list read, if it was made under the same configuration.
+
+    Args:
+        state: the sync state
+        table: the list's destination table
+        list_filter: what the list read selects, so a read made under other settings is not continued
+
+    Returns:
+        The saved progress, or an empty dictionary
+    """
+    progress = state[LIST_PROGRESS_STATE].get(table)
+    if not isinstance(progress, dict) or progress.get("filter") != list_filter:
+        return {}
+    if progress.get("cursor") is None or not isinstance(progress.get("listed"), list):
+        return {}
+    return progress
+
+
+def _fetch_page(fetch_page, cursor, resumed: bool, label: str) -> tuple:
+    """
+    Fetch a page, and when a cursor saved by an earlier sync is refused, report that the read must restart.
+
+    Args:
+        fetch_page: a function that takes a cursor, or None for the first page
+        cursor: the cursor to request
+        resumed: whether the cursor was saved by an earlier sync
+        label: what is being read, for the log
+
+    Returns:
+        (rows, next cursor, whether the saved cursor was refused)
+    """
+    try:
+        rows, next_cursor = fetch_page(cursor)
+    except vercel_client.VercelApiError as e:
+        if not resumed or e.status_code not in __REFUSED_CURSOR_STATUSES:
+            raise
+        log.warning(f"{label}: the saved page position was refused ({e}); reading from the start")
+        return [], None, True
+    return rows, next_cursor, False
+
+
+def _read_list(client, state, table, list_filter, fetch_page, handle_row, issues):
+    """
+    Read every page of a list, checkpointing the page position after each page.
+
+    Args:
+        client: the paced session
+        state: the sync state, updated in place
+        table: the list's destination table, which names its saved progress
+        list_filter: what the read selects
+        fetch_page: a function that takes a cursor and returns (rows, next cursor)
+        handle_row: a function that takes one raw record and returns its id, writing whatever it selects
+        issues: counts of values the sync could not use
+
+    Returns:
+        (ids of every record listed, whether this sync read the whole list from its first page)
+    """
+    progress = _saved_progress(state, table, list_filter)
+    listed = list(progress.get("listed") or [])
+    cursor = progress.get("cursor")
+    resumed = cursor is not None
+    while True:
+        rows, next_cursor, refused = _fetch_page(fetch_page, cursor, resumed, table)
+        if refused:
+            listed, cursor, resumed = [], None, False
+            continue
+        for raw in rows:
+            record_id = handle_row(raw, listed)
+            if record_id is not None:
+                listed.append(record_id)
+        if next_cursor is None:
+            break
+        cursor = next_cursor
+        state[LIST_PROGRESS_STATE][table] = {
+            "filter": list_filter,
+            "cursor": cursor,
+            "listed": listed,
+        }
+        save_state(state, issues)
+    state[LIST_PROGRESS_STATE].pop(table, None)
+    return listed, not resumed
+
+
+def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts: dict):
+    """
+    Read the team's project list and write each selected project with its cron jobs and domains. After a
+    complete list, mark deleted the projects the team no longer has.
+
+    Each next page of the project list starts with the last project of the page before it, so a project already
+    listed is skipped.
+
+    Args:
+        client: the paced session
+        settings: the parsed configuration
+        state: the sync state, checkpointed after every page but the last
+        issues: counts of values and projects the sync could not use
+        counts: rows written and deleted per table, updated in place
+    """
+    selected = settings["project_ids"]
+    known = known_keys(state, PROJECT_TABLE)
+
+    def handle_project(raw, listed):
+        project_id = build_project_row(raw)["id"]
+        if project_id in listed:
+            return None
+        if not selected or project_id in selected:
+            _upsert(PROJECT_TABLE, build_project_row(raw, issues), counts)
+            _remember(known, project_id)
+            sync_cron_jobs(raw, project_id, state, issues, counts)
+            sync_project_domains(client, project_id, state, issues, counts)
+        return project_id
+
+    listed, complete = _read_list(
+        client,
+        state,
+        PROJECT_TABLE,
+        ",".join(sorted(selected)),
+        lambda cursor: vercel_client.fetch_projects_page(client, cursor),
+        handle_project,
+        issues,
+    )
+    if not complete:
+        return
+    for project_id in list(known):
+        if project_id not in listed:
+            forget_project(project_id, state, counts, mark_deleted=True)
+        elif selected and project_id not in selected:
+            forget_project(project_id, state, counts, mark_deleted=False)
+
+
+def sync_domains(client, state: dict, issues: RowIssues, counts: dict):
+    """
+    Read the team's domain list, write every domain, and after a complete list mark deleted the ones it no longer
+    holds.
+
+    Args:
+        client: the paced session
+        state: the sync state, checkpointed after every page but the last
+        issues: counts of values the sync could not use
+        counts: rows written and deleted per table, updated in place
+    """
+    known = known_keys(state, DOMAIN_TABLE)
+
+    def handle_domain(raw, listed):
+        row = build_domain_row(raw, issues)
+        if row["id"] in listed:
+            return None
+        _upsert(DOMAIN_TABLE, row, counts)
+        _remember(known, row["id"])
+        return row["id"]
+
+    listed, complete = _read_list(
+        client,
+        state,
+        DOMAIN_TABLE,
+        "",
+        lambda cursor: vercel_client.fetch_domains_page(client, cursor),
+        handle_domain,
+        issues,
+    )
+    if not complete:
+        return
+    for domain_id in [domain_id for domain_id in known if domain_id not in listed]:
+        _delete(DOMAIN_TABLE, {"id": domain_id}, counts)
+        known.remove(domain_id)

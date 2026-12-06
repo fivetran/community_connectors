@@ -1,0 +1,7 @@
+# This pyproject.toml defines connector metadata. The connector has no dependencies beyond the packages
+# pre-installed in the Fivetran environment (fivetran_connector_sdk and requests), so it declares none.
+
+[project]
+name = "vercel-platform-connector"
+version = "0.1.0"
+description = "Syncs a Vercel team's projects, cron jobs, domains, deployments, activity events and FOCUS billing charges from the Vercel REST API."

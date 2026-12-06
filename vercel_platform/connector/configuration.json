@@ -1,0 +1,10 @@
+{
+  "api_token": "<YOUR_VERCEL_TEAM_ACCESS_TOKEN>",
+  "team_id": "<OPTIONAL_VERCEL_TEAM_ID>",
+  "project_ids": "<OPTIONAL_COMMA_SEPARATED_PROJECT_IDS>",
+  "deployment_history_days": "<DEPLOYMENT_HISTORY_DAYS>",
+  "deployment_lookback_hours": "<DEPLOYMENT_LOOKBACK_HOURS>",
+  "billing_history_days": "<BILLING_HISTORY_DAYS>",
+  "billing_lookback_days": "<BILLING_LOOKBACK_DAYS>",
+  "include_event_text": "<TRUE_OR_FALSE>"
+}
