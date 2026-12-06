@@ -95,6 +95,7 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
 
     Raises:
         RecordLayoutError: if a first window's deployments have no usable creation time
+        VercelApiError: if a page cannot be read, other than a 404 for a configured project
     """
     for scope in scopes(settings):
         entry = _entry(state, DEPLOYMENTS_STATE, scope)

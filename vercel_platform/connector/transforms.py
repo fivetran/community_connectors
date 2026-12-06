@@ -295,22 +295,22 @@ def ms_timestamp(value, issues=None):
         issues: counts of values the sync could not use
 
     Returns:
-        The UTC time as YYYY-MM-DDTHH:MM:SSZ, with six fraction digits when the time has milliseconds, or None
-        when the value is missing or zero (not set), or is not a whole number of milliseconds after 1970 and
-        before 3000, which is counted
+        The UTC time as YYYY-MM-DDTHH:MM:SSZ, with six fraction digits when the time has milliseconds, or None.
+        None is not counted for a missing value or zero, which means the time is not set. It is counted for a
+        value that is not a whole number, or that falls at or before 1970 or in or after the year 3000.
     """
     milliseconds = as_int(value, issues)
     if milliseconds is None or milliseconds == 0:
         # Zero is the API's way of saying a time is not set, like a missing value
         return None
-    if not usable_ms(milliseconds):
+    if not _usable_ms(milliseconds):
         _count(issues)
         return None
     moment = datetime.fromtimestamp(milliseconds / __MILLISECONDS_PER_SECOND, tz=timezone.utc)
     return _format(moment)
 
 
-def usable_ms(milliseconds: int) -> bool:
+def _usable_ms(milliseconds: int) -> bool:
     """
     Tell whether a time in Unix milliseconds is one a Vercel record can have.
 
@@ -336,14 +336,15 @@ def creation_ms(raw: dict, *fields: str):
     """
     for field in fields:
         value = as_int(raw.get(field))
-        if value is not None and usable_ms(value):
+        if value is not None and _usable_ms(value):
             return value
     return None
 
 
 def _creation_timestamp(raw: dict, fields: tuple, issues):
     """
-    Convert a record's creation time for its created_at column, counting it when no field supplies one.
+    Convert a record's creation time for its created_at column. Every record has one, so it is counted when no
+    field supplies a usable one, including when the fields are missing or zero.
 
     Args:
         raw: the API record
