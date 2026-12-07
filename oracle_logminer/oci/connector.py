@@ -2252,12 +2252,11 @@ def _snapshot(conn: oracledb.Connection, settings: dict, state: dict) -> None:
     if isinstance(snap, dict) and {"scn", "mine_from", "done_tables"} <= snap.keys():
         try:
             LogMinerManager(conn).check_scn_within_archive_window(int(snap["mine_from"]))
-        except RuntimeError:
-            log.warning(
-                "Saved snapshot position is older than the redo retention window; "
-                "restarting the snapshot from scratch."
-            )
-            snap = None
+        except RuntimeError as err:
+            raise RuntimeError(
+                "Saved snapshot redo is no longer available. Run a full Fivetran re-sync "
+                "that clears previously delivered rows before restarting the snapshot."
+            ) from err
     else:
         snap = None
 
