@@ -2028,8 +2028,7 @@ def _apply_record(
     if pk_cols and any(values.get(c) is None for c in pk_cols):
         return _policy_fail(
             f"Primary key {pk_cols} is missing from the redo for {operation} at {where}. Enable "
-            "supplemental logging on the table (see README: Supplemental logging). "
-            f"SQL_REDO sample: {sql_redo[:300]!r}",
+            "supplemental logging on the table (see README: Supplemental logging).",
             on_parse_error,
         )
     missing = sorted(c for c in (cm.required if cm else ()) if c not in values)
@@ -2038,7 +2037,7 @@ def _apply_record(
         log.warning(
             f"Row image for {table_name} is incomplete (not in redo: {sorted(set(missing) | set(lob_cols))}); "
             "upserting what the redo carries. If this is every update, the table's supplemental "
-            f"logging is not taking effect (see README). SQL_REDO sample: {sql_redo[:300]!r}"
+            "logging is not taking effect (see README)."
         )
 
     values["_logminer_scn"] = record.get("scn")
