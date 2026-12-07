@@ -1,3 +1,9 @@
+---
+name: DataCamp
+description: Sync course catalog from DataCamp LMS
+category: SaaS & APIs
+---
+
 # DataCamp LMS Catalog API Connector Example
 
 ## Connector overview
@@ -66,7 +72,7 @@ The connector requires bearer token authentication for the DataCamp LMS Catalog 
 
 This connector example uses the standard libraries provided by Python and does not require any additional packages.
 
-> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `requirements.txt`.
+> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `pyproject.toml`.
 
 ## Authentication
 

@@ -1,3 +1,9 @@
+---
+name: Amazon Video Central
+description: Sync report data from Amazon Video Central API
+category: SaaS & APIs
+---
+
 # Amazon Video Central Connector Example
 
 ## Connector overview
@@ -69,11 +75,13 @@ Configuration parameters:
 
 This connector requires the `cryptography` library for Fernet token encryption:
 
-```
-cryptography==44.0.2
+```toml
+dependencies = [
+  "cryptography==44.0.2",
+]
 ```
 
-> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `requirements.txt`.
+> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `pyproject.toml`.
 
 ## Authentication
 

@@ -1,3 +1,9 @@
+---
+name: Apache Druid (SQL API)
+description: Sync data from Apache Druid using Druid's SQL API with time-based pagination and incremental sync.
+category: Databases
+---
+
 # Apache Druid Connector Example
 
 ## Connector overview
@@ -74,7 +80,8 @@ Configuration parameters:
 
 This connector uses only the pre-installed packages available in the Fivetran environment. No additional dependencies are required.
 
-> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `requirements.txt`.
+This connector does not require any additional Python packages beyond what is pre-installed in the Fivetran environment, so no dependency list needs to be declared in `requirements.txt` or `pyproject.toml`.
+> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `pyproject.toml`.
 
 ## Authentication
 

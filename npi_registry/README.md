@@ -1,3 +1,9 @@
+---
+name: NPPES NPI Registry
+description: Sync healthcare provider data from NPPES NPI Registry
+category: SaaS & APIs
+---
+
 # NPPES NPI Registry Connector Example
 
 ## Connector overview
@@ -68,9 +74,9 @@ To generate your API URL:
 
 ## Requirements file
 
-This connector does not require any additional Python packages beyond those pre-installed in the Fivetran environment. Therefore, no `requirements.txt` file is needed.
+This connector does not require any additional Python packages beyond those pre-installed in the Fivetran environment. Therefore, no `pyproject.toml` file is needed.
 
-> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `requirements.txt`.
+> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `pyproject.toml`.
 
 ## Authentication
 

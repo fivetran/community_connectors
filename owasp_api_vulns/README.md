@@ -1,3 +1,9 @@
+---
+name: OWASP API Vulnerabilities
+description: Sync OWASP API vulnerability data from NVD 2.0
+category: SaaS & APIs
+---
+
 # OWASP API Vulnerabilities Connector Example
 
 ## Connector overview
@@ -68,9 +74,9 @@ The connector requires the following configuration parameters in the `configurat
 
 ## Requirements file
 
-This connector does not require any external Python libraries to be listed in `requirements.txt`.
+This connector does not require any external Python libraries to be listed in `pyproject.toml`.
 
-> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `requirements.txt`.
+> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `pyproject.toml`.
 
 ## Authentication
 

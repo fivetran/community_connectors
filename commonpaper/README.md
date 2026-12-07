@@ -1,3 +1,9 @@
+---
+name: Common Paper
+description: Sync agreement data from Common Paper
+category: SaaS & APIs
+---
+
 # Common Paper Connector Example
 
 ## Connector overview
@@ -59,7 +65,7 @@ Configuration parameters:
 
 The connector does not use any additional Python packages.
 
-> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `requirements.txt`.
+> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `pyproject.toml`.
 
 ## Authentication
 

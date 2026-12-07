@@ -1,3 +1,9 @@
+---
+name: BAI2 SFTP
+description: Fetch BAI2-format cash management files from an SFTP server and load all transactions into a single destination table with incremental sync and structured ACH field parsing
+category: SaaS & APIs
+---
+
 # BAI2 SFTP Connector Example
 
 Fivetran custom connector that fetches BAI2-format cash management files from an SFTP server and loads all transactions into a single `bai2_transactions` table in your destination.
@@ -101,14 +107,15 @@ Example `configuration.json`:
 
 ## Requirements file
 
-The `requirements.txt` file specifies the Python libraries required by this connector:
+The `pyproject.toml` file specifies the Python libraries required by this connector:
 
+```toml
+dependencies = [
+  "paramiko==3.5.1",
+]
 ```
-paramiko==3.5.1
-```
 
-> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `requirements.txt`.
-
+> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `pyproject.toml`.
 
 ## Authentication
 

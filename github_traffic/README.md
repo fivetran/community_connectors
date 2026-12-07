@@ -1,3 +1,9 @@
+---
+name: GitHub Repository Traffic
+description: Sync GitHub repository traffic data
+category: SaaS & APIs
+---
+
 # GitHub Repository Traffic Connector Example
 
 ## Connector overview
@@ -50,7 +56,7 @@ Update the `configuration.json` file with your GitHub Personal Access Token and 
 
 This connector uses only pre-installed packages in the Fivetran environment.
 
-> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `requirements.txt`.
+> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `pyproject.toml`.
 
 ## Authentication
 

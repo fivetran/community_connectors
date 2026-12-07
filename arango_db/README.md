@@ -1,3 +1,9 @@
+---
+name: ArangoDB
+description: Sync document and edge collections from ArangoDB multi-model database
+category: Databases
+---
+
 # ArangoDB Connector Example
 
 ## Connector overview
@@ -62,11 +68,13 @@ Configuration parameters:
 
 The connector requires the `python-arango` package to connect to ArangoDB databases.
 
-```
-python-arango
+```toml
+dependencies = [
+  "python-arango",
+]
 ```
 
-> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `requirements.txt`.
+> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `pyproject.toml`.
 
 ## Authentication
 

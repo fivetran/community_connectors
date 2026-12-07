@@ -1,6 +1,14 @@
+---
+name: "<Source name, for example GitHub>"
+description: "<One-sentence description of what the connector syncs>"
+category: "<One of: Databases, Cloud Data Warehouses, Message Queues & Streaming, AI and Connector SDK, SaaS & APIs>"
+---
+
 # Connector SDK Individual Example README.md Structure Template
 
 *Instructions: Every example added to the repository should have a comprehensive README.md to make it easy for users landing directly on the README to understand what the example does, how to configure it for their own use, and how to find more information about working with Connector SDK.*
+
+*The README.md must start with the frontmatter block above. The Fivetran docs community connectors catalog is generated from it, and the README frontmatter check validates it. Use the same name, description, and category as the connector's entry in the root `README.md`.*
 
 *For source examples, the top-level (H1) heading must be in the following format: "# <source-name> Connector Example" (e.g. "# GitHub Connector Example").*
 
@@ -21,7 +29,7 @@
 *Do not duplicate the content in several sections. For example, do not add a Schema Definition section since the Tables Created section should include schema-related information.*
 *Do create additional sections decribing example-specific areas if the sections present in this template do not cover them.*
 *Use hyphen (-) in bulleted lists instead of asterisk (*).*
-*Enclose file names in backticks, for example, `configuration.json`, `requirements.txt`, `connector.py`, `mock\_api`.*
+*Enclose file names in backticks, for example, `configuration.json`, `requirements.txt`, `pyproject.toml`, `connector.py`, `mock\_api`.*
 *Do not use emojis.*
 
 
@@ -82,15 +90,29 @@ fivetran init --template <connector-name>
 
 
 ## Requirements file
-*Explain the role of the `requirements.txt` file in specifying the Python libraries required by the connector.*
+*Use one dependency manifest format for the connector: `requirements.txt` or `pyproject.toml`.*
+
+### If using `requirements.txt`
+*If choosing `requirements.txt`, replace the template's `pyproject.toml` with it. Explain the role of the `requirements.txt` file in specifying the Python libraries required by the connector.*
 
 *Example content of `requirements.txt`:*
 
-```
-pandas
+```txt
+pandas==2.0.3
 ```
 
-> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `requirements.txt`. 
+### If using `pyproject.toml`
+*Explain the role of `pyproject.toml` in specifying Python libraries required by the connector.*
+
+*Example dependencies under the existing `[project]` section in `pyproject.toml`:*
+
+```toml
+dependencies = [
+  "pandas==2.0.3",
+]
+```
+
+> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in `requirements.txt` or `pyproject.toml`.
 
 ## Authentication
 *Explain the authentication mechanism used to access the source (e.g., API Key, OAuth2) and provide steps to obtain necessary credentials.*

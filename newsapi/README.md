@@ -1,3 +1,9 @@
+---
+name: News API
+description: Sync news articles from NewsAPI
+category: SaaS & APIs
+---
+
 # News API Connector Example
 
 ## Connector overview
@@ -60,7 +66,7 @@ The connector requires the following configuration parameters:
 
 This connector does not require any additional Python packages beyond what is pre-installed in the Fivetran environment . 
 
-> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `requirements.txt`.
+> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `pyproject.toml`.
 
 ## Authentication
 

@@ -1,3 +1,9 @@
+---
+name: Fixed-Width SFTP
+description: Read 12 fixed-width files from 3 SFTP subdirectories (ELAN, CUP, LPL/DFM) into 12 destination tables with soft-delete purge logic and implied-decimal parsing
+category: SaaS & APIs
+---
+
 # Fixed-Width SFTP Connector Example
 
 Fivetran Connector SDK connector that reads 12 fixed-width files delivered daily to an SFTP server by three financial-data providers (ELAN, CUP, LPL/DFM) and syncs them to 12 destination tables.
@@ -156,13 +162,15 @@ All keys are validated at startup. An invalid `sftp_host_key` raises `ValueError
 
 ## Requirements file
 
-The `requirements.txt` file specifies the Python libraries required by this connector:
+The `pyproject.toml` file specifies the Python libraries required by this connector:
 
-```
-paramiko==3.5.1
+```toml
+dependencies = [
+  "paramiko==3.5.1",
+]
 ```
 
-> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `requirements.txt`.
+> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `pyproject.toml`.
 
 ---
 

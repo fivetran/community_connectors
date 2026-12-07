@@ -1,3 +1,9 @@
+---
+name: AWS DocumentDB
+description: Connect to AWS DocumentDB and sync collections (Hybrid Deployment compatible)
+category: Databases
+---
+
 # AWS DocumentDB Connector Example
 
 ## Connector overview
@@ -83,12 +89,14 @@ The connector requires the following configuration parameters:
 
 The connector requires the PyMongo driver and dateutil for timestamp parsing:
 
-```
-pymongo
-python-dateutil
+```toml
+dependencies = [
+  "pymongo",
+  "python-dateutil",
+]
 ```
 
-> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `requirements.txt`.
+> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `pyproject.toml`.
 
 ## Authentication
 

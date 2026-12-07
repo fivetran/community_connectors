@@ -1,3 +1,9 @@
+---
+name: Checkly
+description: Sync monitoring check data and analytics from Checkly
+category: SaaS & APIs
+---
+
 # Checkly API Connector Example
 
 ## Connector overview
@@ -67,7 +73,7 @@ Optional parameters:
 
 This connector example uses standard libraries provided by Python and does not require any additional packages.
 
-> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `requirements.txt`.
+> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `pyproject.toml`.
 
 ## Authentication
 
