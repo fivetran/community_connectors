@@ -320,10 +320,10 @@ def _classify_column(
     dt = (data_type or "").upper()
     if dt == "NUMBER":
         if scale is None and precision is None:
-            return "decimal", dict(_DEC_UNCONSTRAINED)
+            return "decimal", "STRING"
         s = 0 if scale is None else int(scale)
         if s < 0:
-            return "double", "DOUBLE"
+            return "decimal", "STRING"
         if s == 0 and precision is not None and int(precision) <= _LONG_MAX_PRECISION:
             return "long", "LONG"
         p = 38 if precision is None else int(precision)
