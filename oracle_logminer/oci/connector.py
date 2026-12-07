@@ -2292,6 +2292,7 @@ def _snapshot(conn: oracledb.Connection, settings: dict, state: dict) -> None:
     def progress(done: list[str]) -> None:
         _checkpoint({"initial_sync_done": False, "snapshot": {**snap, "done_tables": list(done)}})
 
+    progress(snap["done_tables"])
     _run_initial_sync(
         conn=conn,
         schema=schema_name,
