@@ -2375,10 +2375,13 @@ def _incremental(conn: oracledb.Connection, settings: dict, state: dict) -> None
         def apply_row(row: dict) -> bool:
             return _apply_record(conn, schema_name, pk_map, row, settings["on_parse_error"], meta)
 
+        if not table_names:
+            raise ValueError("No configured tables selected for incremental mining.")
+
         total = _mine_incremental(
             lm=lm,
             schema=schema_name,
-            tables_filter=tables_filter,
+            tables_filter=table_names,
             apply_row=apply_row,
             batch_size=settings["batch_size"],
             max_archived_logs=settings["max_archived_logs"],
