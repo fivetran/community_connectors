@@ -1368,13 +1368,19 @@ class LogMinerManager:
                     max_archived_logs=max_archived_logs,
                 )
                 with self._conn.cursor() as cur:
-                    cur.execute("""
+                    cur.execute(
+                        """
                         BEGIN
                             DBMS_LOGMNR.START_LOGMNR(
-                                OPTIONS => DBMS_LOGMNR.DICT_FROM_ONLINE_CATALOG
+                                STARTSCN => :start_scn,
+                                ENDSCN   => :end_scn,
+                                OPTIONS  => DBMS_LOGMNR.DICT_FROM_ONLINE_CATALOG
                             );
                         END;
-                        """)
+                        """,
+                        start_scn=start_scn,
+                        end_scn=end_scn,
+                    )
         except Exception:
             # A failed start (or a half-built non-PDB log list) must not leak a session.
             self.stop_quietly()
