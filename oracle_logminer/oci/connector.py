@@ -1955,7 +1955,7 @@ def _prepare_values(
     lobs: list[str] = []
     kinds = cm.kinds if cm else {}
     for col, val in parsed.items():
-        if _PLACEHOLDER_COL_RE.fullmatch(col):
+        if _PLACEHOLDER_COL_RE.fullmatch(col) and col not in kinds:
             raise ValueError(
                 f"LogMiner returned placeholder column {col!r} for {table}: the table structure "
                 "changed after this redo was written (DDL). Re-sync the table"
