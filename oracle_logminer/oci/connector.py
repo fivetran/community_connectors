@@ -1861,15 +1861,19 @@ def _capture_floor(conn: oracledb.Connection, check_enabled: bool) -> tuple[int,
         try:
             with conn.cursor() as cur:
                 cur.execute(f"SELECT START_SCN, XID FROM {view}")
-                rows = cur.fetchall()
+                floor = boundary
+                xids = set()
+                for start_scn, xid in cur:
+                    if start_scn is not None:
+                        floor = min(floor, int(start_scn))
+                    if xid is not None:
+                        xids.add(_xid_key(xid))
         except oracledb.DatabaseError as err:
             if "ORA-00942" in str(err) or "ORA-01031" in str(err):
                 last_err = err
                 continue
             raise
-        starts = [int(r[0]) for r in rows if r[0] is not None]
-        xids = {_xid_key(r[1]) for r in rows if r[1] is not None}
-        return boundary, min([boundary] + starts), xids
+        return boundary, floor, xids
     raise RuntimeError(
         "Cannot read GV$TRANSACTION / V$TRANSACTION, which is required to guarantee no change is "
         "missed. Ask a DBA to run: GRANT SELECT ON V_$TRANSACTION TO <user>; "
