@@ -615,14 +615,7 @@ def _run_initial_sync(
             try:
                 cur.execute(f"SELECT * FROM {fq}")
             except oracledb.Error as err:
-                if _ora_code(err) == 942:
-                    log.warning(
-                        f"Initial sync: skipping {fq} — no SELECT privilege "
-                        f"or table does not exist (ORA-00942)"
-                    )
-                    done.append(table_name)
-                    continue
-                log.severe(f"Initial sync failed on {fq}: {err}")
+                log.error(f"Initial sync failed on {fq}: {err}")
                 raise
 
             col_names = _column_names(cur.description)
@@ -843,11 +836,12 @@ def _normalise_datetime_literal(literal: str, fmt: str | None = None) -> str:
 
 def _unescape_unistr(text: str) -> str:
     text = text.replace("''", "'")
-    return re.sub(
+    decoded = re.sub(
         r"\\(\\|[0-9A-Fa-f]{4})",
         lambda m: "\\" if m.group(1) == "\\" else chr(int(m.group(1), 16)),
         text,
     )
+    return decoded.encode("utf-16-le", errors="surrogatepass").decode("utf-16-le")
 
 
 def _parse_value(raw: str) -> Any:
