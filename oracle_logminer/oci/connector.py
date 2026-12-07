@@ -2353,6 +2353,9 @@ def _incremental(conn: oracledb.Connection, settings: dict, state: dict) -> None
                     tables_filter=new_tables,
                     batch_size=settings["batch_size"],
                     column_meta=meta,
+                    progress=lambda done: _checkpoint(
+                        {**state, "snapshot_tables": sorted(set(known) | set(done))}
+                    ),
                     checkpoint_rows=settings["checkpoint_rows"],
                 )
                 known = sorted(set(known) | set(new_tables))
