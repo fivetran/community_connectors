@@ -1995,7 +1995,9 @@ def _apply_record(
         parsed = parse_sql_redo(operation=operation, sql_redo=sql_redo)
         values, lob_cols = _prepare_values(table_name, parsed, cm)
     except (ValueError, TypeError, ArithmeticError) as err:
-        return _policy_fail(f"Failed to parse SQL_REDO for {where}: {err}", on_parse_error, err)
+        return _policy_fail(
+            f"Failed to parse SQL_REDO for {where} ({type(err).__name__})", on_parse_error
+        )
 
     if operation == "DELETE":
         keys = values
