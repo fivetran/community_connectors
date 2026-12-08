@@ -54,10 +54,10 @@ def build_form(defaults: dict, tests: list) -> ConfigurationForm:
     form.add_field(
         form_field.TextField(
             "deployment_history_days",
-            label="Days of deployments to read first",
+            label="Days of deployments with no saved creation time",
             description=(
                 "How far back a deployment window starts for the team, or a configured project, before any "
-                "deployment time has been saved for it. "
+                "deployment creation time has been saved for it, on every such sync. "
                 f"Optional. Defaults to {defaults['deployment_history_days']}, at most "
                 f"{defaults['max_deployment_history_days']}."
             ),
@@ -70,7 +70,7 @@ def build_form(defaults: dict, tests: list) -> ConfigurationForm:
             label="Hours of deployments to read again",
             description=(
                 "Deployments change state after they are created and have no update time, so a window starts "
-                "this many hours before the newest deployment time already saved. "
+                "this many hours before the newest deployment creation time already saved. "
                 f"Optional. Defaults to {defaults['deployment_lookback_hours']}, at "
                 f"most {defaults['max_deployment_lookback_hours']}."
             ),

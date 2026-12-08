@@ -1,4 +1,4 @@
-"""Deployments and events: read newest first, in a window that ends at the newest record already synced.
+"""Deployments and events: read newest first, each in a window whose start is set by the newest time saved for it.
 
 Each read covers one window. Its position is checkpointed after every page, and the saved newest time advances
 only after the window's last page, so a sync that stops midway continues from the next page of the same window.
@@ -160,7 +160,7 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                     )
                 # A first window that found no deployment saves no newest time, so the next sync reads
                 # deployment_history_days back again instead of from the start of Unix time; a later one keeps
-                # the newest time it started from
+                # the saved newest time it was given
                 if window["newest"]:
                     entry["newest"] = window["newest"]
                 entry.pop("window")
