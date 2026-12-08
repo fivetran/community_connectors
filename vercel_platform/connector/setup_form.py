@@ -54,7 +54,7 @@ def build_form(defaults: dict, tests: list) -> ConfigurationForm:
     form.add_field(
         form_field.TextField(
             "deployment_history_days",
-            label="Days of deployments on the first sync",
+            label="Days of deployments to read when none is saved yet",
             description=(
                 f"Optional. Defaults to {defaults['deployment_history_days']}, at most "
                 f"{defaults['max_deployment_history_days']}."
