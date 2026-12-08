@@ -329,7 +329,7 @@ def _classify_column(
         p = 38 if precision is None else int(precision)
         p = min(38, max(p, s))
         if s > 37:
-            return "double", "DOUBLE"
+            return "decimal", "STRING"
         return "decimal", {"type": "DECIMAL", "precision": p, "scale": s}
     if dt in ("FLOAT", "BINARY_FLOAT", "BINARY_DOUBLE"):
         return "double", "DOUBLE"
