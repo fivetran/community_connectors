@@ -131,7 +131,7 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                 if project_id is None:
                     raise
                 # The endpoint answers 404 for a project the team no longer has, or an ID that is wrong. The
-                # project's events are still read. The saved position does not move: pages are newest first,
+                # project's events are still read. The saved newest time does not move: pages are newest first,
                 # so the newest time read so far would skip the older pages not yet read.
                 issues.deployment_projects_not_found += 1
                 entry.pop("window")
@@ -165,11 +165,11 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                 save_state(state, issues)
                 break
             if next_until is vercel_client.UNCLEAR_END:
-                # The window may go on past this page. It is kept with its start and read again from its newest
-                # end by the next sync, so nothing this one could not reach is skipped and the saved newest time
-                # does not move until the window completes.
+                # The window may go on past this page. It ends here the way a 404 ends it: the saved newest time
+                # does not move, so the next sync builds a new window from it (refer to the README's Pagination
+                # section for what a first window gives up).
                 issues.reads_ended_unconfirmed += 1
-                window["until"] = None
+                entry.pop("window")
                 save_state(state, issues)
                 break
             vercel_client.check_new_cursor(
