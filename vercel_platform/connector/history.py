@@ -165,10 +165,8 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                 save_state(state, issues)
                 break
             if next_until is vercel_client.UNCLEAR_END:
-                # The window may go on past this page. It ends here the way a 404 ends it: the saved newest time
-                # does not move, and the next sync builds a new window from it, or from deployment_history_days
-                # before that sync when none is saved (refer to the README's Pagination section for what a first
-                # window gives up).
+                # The window may go on past this page. It ends here the way a 404 ends it, and the saved newest time
+                # does not move (refer to the README's Pagination section for where the next window starts).
                 issues.reads_ended_unconfirmed += 1
                 entry.pop("window")
                 save_state(state, issues)
