@@ -2427,6 +2427,14 @@ def _sync_once(configuration: dict, settings: dict, state: dict) -> None:
 
 
 def update(configuration: dict, state: dict):
+    """
+    Sync Oracle snapshot rows or committed LogMiner changes to the destination.
+    See https://fivetran.com/docs/connector-sdk/technical-reference/connector-sdk-methods#update
+    Args:
+        configuration: Connection details and sync settings.
+        state: Progress from the previous run; empty on the first sync or a full resync.
+    """
+    log.warning("Example: Databases : Oracle Autonomous Database (LogMiner)")
     validate_configuration(configuration)
     settings = _read_settings(configuration)
 
