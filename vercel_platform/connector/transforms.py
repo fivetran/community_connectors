@@ -164,7 +164,8 @@ def as_float(value, issues=None):
     if not math.isfinite(number):
         _count(issues)
         return None
-    return number
+    # -0.0 and 0.0 are one value; adding 0.0 writes both as 0.0
+    return number + 0.0
 
 
 def as_bool(value, issues=None):

@@ -359,8 +359,9 @@ def rows_from_body(body: dict, key: str, label: str) -> list:
 
 # What next_cursor returns for a short page whose next names the position the page was read from. The page may
 # be the last one or may have been trimmed, and following the cursor would return it again, so the caller writes
-# the page, ends the read and treats it as incomplete: nothing is marked deleted, and the next sync reads the list
-# again from its first page, or the deployment window again from its last saved position.
+# the page, ends the read and treats it as incomplete: nothing is marked deleted, the next sync reads the list again
+# from its first page, and a deployment window is read again from deployment_lookback_hours before the newest
+# deployment saved by an earlier sync (deployment_history_days back when there is none).
 UNCLEAR_END = object()
 
 
@@ -514,7 +515,8 @@ def fetch_projects_page(client: VercelClient, cursor=None) -> tuple:
         cursor: pagination.next of the previous page, or None for the first page
 
     Returns:
-        (projects, next cursor, None after the last page, or UNCLEAR_END)
+        (projects, next), where next is the cursor of the next page, None after the last page, or
+        UNCLEAR_END
     """
     label = "projects"
     params = {"limit": PAGE_SIZE}
@@ -535,7 +537,8 @@ def fetch_project_domains_page(client: VercelClient, project_id: str, cursor=Non
         cursor: pagination.next of the previous page, or None for the first page
 
     Returns:
-        (domains, next cursor, None after the last page, or UNCLEAR_END)
+        (domains, next), where next is the cursor of the next page, None after the last page, or
+        UNCLEAR_END
     """
     label = f"domains of project {project_id}"
     params = {"limit": PAGE_SIZE}
@@ -556,7 +559,8 @@ def fetch_domains_page(client: VercelClient, cursor=None) -> tuple:
         cursor: pagination.next of the previous page, or None for the first page
 
     Returns:
-        (domains, next cursor, None after the last page, or UNCLEAR_END)
+        (domains, next), where next is the cursor of the next page, None after the last page, or
+        UNCLEAR_END
 
     Raises:
         VercelAccessError: if the token cannot read the team's domains
@@ -586,7 +590,8 @@ def fetch_deployments_page(client: VercelClient, since: int, until=None, project
         project_id: the project to read, or None for every project of the team
 
     Returns:
-        (deployments, next cursor, None after the last page, or UNCLEAR_END)
+        (deployments, next), where next is the cursor of the next page, None after the last page, or
+        UNCLEAR_END
     """
     label = "deployments" if project_id is None else f"deployments of project {project_id}"
     params = {"limit": PAGE_SIZE, "since": since}

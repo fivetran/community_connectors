@@ -319,7 +319,8 @@ def _read_list(client, state, table, list_filter, fetch_page, id_of, handle_row,
         state: the sync state, updated in place
         table: the list's destination table, which names its saved progress
         list_filter: what the read selects
-        fetch_page: a function that takes a cursor and returns (rows, next cursor)
+        fetch_page: a function that takes a cursor and returns (rows, next), where next is the next cursor, None
+            after the last page, or vercel_client.UNCLEAR_END
         id_of: a function that reads a raw record's id, raising RecordLayoutError when it has none
         handle_row: a function that takes one raw record and its id and writes whatever it selects
         issues: counts of values the sync could not use

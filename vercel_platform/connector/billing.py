@@ -132,9 +132,7 @@ def sync_billing(client, settings: dict, state: dict, now: datetime, issues: Row
             client, day.isoformat(), next_day.isoformat()
         ):
             row = build_billing_charge_row(raw, issues)
-            # -0.0 and 0.0 are one value, so both are written as 0.0 before the digest is taken
-            values = {k: 0.0 if isinstance(v, float) and v == 0 else v for k, v in row.items()}
-            digest = hashlib.sha256(json.dumps(values, sort_keys=True).encode("utf-8")).digest()
+            digest = hashlib.sha256(json.dumps(row, sort_keys=True).encode("utf-8")).digest()
             earlier = day_digests.get(row["charge_id"])
             if earlier is not None and earlier != digest:
                 issues.charges_repeated += 1
