@@ -2423,7 +2423,7 @@ def _sync_once(configuration: dict, settings: dict, state: dict) -> None:
         try:
             conn.close()
         except Exception as err:  # a dead connection must not mask the real error
-            log.fine(f"Ignoring error while closing connection: {err}")
+            log.debug(f"Ignoring error while closing connection: {err}")
 
 
 def update(configuration: dict, state: dict):
