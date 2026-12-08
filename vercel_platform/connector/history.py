@@ -5,8 +5,9 @@ only after the window's last page, so a sync that stops midway continues from th
 With project_ids set, each configured project is read with its own window, whether or not it is still in the
 project list, so the history of a deleted project is still read.
 
-Deployments have no update time, and their state changes after they are created, so each window starts
-deployment_lookback_hours before the newest deployment already synced and those deployments are written again.
+Deployments have no update time, and their state changes after they are created, so a window starts
+deployment_lookback_hours before the newest creation time saved for its scope and those deployments are written
+again. A scope with no saved newest time starts deployment_history_days back.
 Events do not change, so their window starts at the newest event already synced.
 """
 
@@ -157,8 +158,9 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                     raise RecordLayoutError(
                         "The API returned deployments without a usable created time"
                     )
-                # A window that found no deployment leaves the position unset, so the next sync reads
-                # deployment_history_days back again instead of from the start of Unix time
+                # A first window that found no deployment leaves the position unset, so the next sync reads
+                # deployment_history_days back again instead of from the start of Unix time; a later one keeps
+                # the newest time it started from
                 if window["newest"]:
                     entry["newest"] = window["newest"]
                 entry.pop("window")
