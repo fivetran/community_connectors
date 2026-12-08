@@ -2455,6 +2455,8 @@ def update(configuration: dict, state: dict):
 
 connector = Connector(update=update, schema=schema)
 
+# Run this block only for local debugging from the command line or an IDE.
+# Fivetran does not call this block in production; validate with 'fivetran debug' before deployment.
 if __name__ == "__main__":
     with open("configuration.json", "r") as f:
         configuration = json.load(f)
