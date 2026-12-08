@@ -823,7 +823,10 @@ def _normalise_datetime_literal(literal: str, fmt: str | None = None) -> str:
         # No format given: Oracle used the session default (NLS_DATE/TIMESTAMP_FORMAT, RR years).
         for py_fmt in _DEFAULT_NLS_FORMATS:
             try:
-                return _fix_rr_century(datetime.strptime(lit, py_fmt)).isoformat()
+                parsed = datetime.strptime(lit, py_fmt)
+                if "%y" in py_fmt:
+                    parsed = _fix_rr_century(parsed)
+                return parsed.isoformat()
             except ValueError:
                 continue
         raise ValueError(f"Cannot interpret date/time literal {literal!r}")
