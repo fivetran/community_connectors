@@ -1863,7 +1863,7 @@ def _capture_floor(conn: oracledb.Connection, check_enabled: bool) -> tuple[int,
         return boundary, boundary, set()
 
     last_err: Exception | None = None
-    for view in ("GV$TRANSACTION", "V$TRANSACTION"):
+    for view in ("GV$TRANSACTION",):
         try:
             with conn.cursor() as cur:
                 cur.execute(f"SELECT START_SCN, XID FROM {view}")
