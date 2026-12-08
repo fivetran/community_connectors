@@ -359,7 +359,7 @@ def rows_from_body(body: dict, key: str, label: str) -> list:
 
 # What next_cursor returns for a short page whose next names the position the page was read from. The page may
 # be the last one or may have been trimmed, and following the cursor would return it again, so the caller writes
-# the page, ends the read and treats it as incomplete: nothing is marked deleted and the saved newest deployment
+# the page, ends the read and treats it as incomplete: nothing is marked deleted and the saved newest creation
 # time does not move (refer to the README's Pagination section).
 UNCLEAR_END = object()
 

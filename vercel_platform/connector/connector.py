@@ -4,7 +4,7 @@ jobs and domains, the team's domains, its deployments and activity events, and i
 FinOps Foundation's FOCUS format.
 
 Projects, cron jobs and domains are read in full on every sync and marked deleted when the API stops listing
-them. Deployments and events are read newest first back to the newest one already synced. Billing charges are
+them. Deployments and events are read newest first in windows (refer to history.py). Billing charges are
 read one day at a time, and each sync reads the most recent days again.
 
 See the Technical Reference documentation (https://fivetran.com/docs/connector-sdk/technical-reference)

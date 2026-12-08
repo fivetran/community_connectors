@@ -158,7 +158,7 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                     raise RecordLayoutError(
                         "The API returned deployments without a usable created time"
                     )
-                # A first window that found no deployment leaves the position unset, so the next sync reads
+                # A first window that found no deployment saves no newest time, so the next sync reads
                 # deployment_history_days back again instead of from the start of Unix time; a later one keeps
                 # the newest time it started from
                 if window["newest"]:
