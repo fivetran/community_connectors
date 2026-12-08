@@ -1,0 +1,8 @@
+{
+  "api_key": "<YOUR_NEON_API_KEY>",
+  "org_id": "<YOUR_NEON_ORGANIZATION_ID>",
+  "project_ids": "<OPTIONAL_COMMA_SEPARATED_PROJECT_IDS>",
+  "sync_hourly_consumption": "<TRUE_OR_FALSE>",
+  "consumption_lookback_days": "<CONSUMPTION_LOOKBACK_DAYS>",
+  "max_windows_per_sync": "<MAX_WINDOWS_PER_SYNC>"
+}
