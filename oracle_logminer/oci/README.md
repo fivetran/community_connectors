@@ -4,7 +4,7 @@ description: Connect and sync data from Oracle Autonomous Database on OCI using 
 category: Databases
 ---
 
-# Oracle LogMiner connector for Oracle Autonomous Database (OCI)
+# Oracle Autonomous Database (OCI) LogMiner Connector Example
 
 ## Connector overview
 
