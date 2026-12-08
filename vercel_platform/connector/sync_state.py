@@ -153,8 +153,8 @@ def report_issues(issues: RowIssues):
     if issues.reads_ended_unconfirmed:
         message = (
             f"{issues.reads_ended_unconfirmed} list read(s) ended on a short page whose next cursor named the "
-            "page's own position. Its rows were written, but nothing was marked deleted from it and no saved "
-            "position moved; the next sync reads it again."
+            "page's own position (the connector log names each list). Its rows were written and nothing was "
+            "marked deleted from it; the next sync reads it again from its start."
         )
         log.warning(message)
         op.warning(message)
