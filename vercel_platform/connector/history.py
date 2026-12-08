@@ -131,10 +131,11 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                 if project_id is None:
                     raise
                 # The endpoint answers 404 for a project the team no longer has, or an ID that is wrong. The
-                # project's events are still read. The saved position does not move: pages are newest first,
-                # so the newest time read so far would skip the older pages not yet read.
+                # project's events are still read. The window is kept with its start and read again from its
+                # newest end: pages are newest first, so saving the newest time read so far would skip the older
+                # pages not yet read, and rebuilding the window from the clock would move its start forward.
                 issues.deployment_projects_not_found += 1
-                entry.pop("window")
+                window["until"] = None
                 save_state(state, issues)
                 break
             created = [creation_ms(raw, "created", "createdAt") for raw in rows]
