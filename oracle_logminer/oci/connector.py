@@ -1914,6 +1914,10 @@ class _Progress:
 
 def _checkpoint(state: dict) -> None:
     """Persist ``state`` and remember it, so a reconnect resumes from the last durable position."""
+    # Save progress by checkpointing after data operations so Fivetran can safely write them.
+    # The next sync or an interrupted run resumes from this position.
+    # Checkpoint regularly for large datasets, even when not using incremental sync.
+    # https://fivetran.com/docs/connector-sdk/best-practices#optimizingperformancewhenhandlinglargedatasets
     op.checkpoint(state)
     _TRACK["state"] = json.loads(json.dumps(state))
 
