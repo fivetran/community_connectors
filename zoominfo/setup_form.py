@@ -116,8 +116,9 @@ def build_form(tests: list) -> ConfigurationForm:
             "enrich_management_levels",
             label="Management levels to enrich",
             description=(
-                "Optional. Comma-separated list, for example C Level Exec,VP Level Exec. "
-                "Leave blank for all levels."
+                "Optional. Comma-separated list from: Board Member, C Level Exec, "
+                "VP Level Exec, Director, Manager, Non Manager. For example "
+                "C Level Exec,VP Level Exec. Leave blank for all levels."
             ),
         )
     )

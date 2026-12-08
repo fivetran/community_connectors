@@ -44,13 +44,10 @@ from constants import (
     ENRICH_BATCH_SIZE,
     ENRICH_WORKERS,
     ENRICH_QUEUE_MAX,
+    ENRICH_QUEUE_POLL_SECONDS,
     CHECKPOINT_EVERY_N_ROWS,
     DEFAULT_COMPANY_ENRICH_FIELDS,
     DEFAULT_CORP_HIER_FIELDS,
-    STATE_CONTACTS_LAST_UPDATED,
-    STATE_SCOOPS_LAST_UPDATED,
-    STATE_INTENT_LAST_UPDATED,
-    STATE_NEWS_LAST_UPDATED,
 )
 
 # HTTP client helpers: token handling, retry transport, and pagination generators.
@@ -64,6 +61,7 @@ from client import (
     paginate,
     paginate_enrich_scoops,
     paginate_enrich_technologies,
+    set_worker_rotation_handler,
     _invalidate_token_cache,
 )
 
@@ -182,8 +180,13 @@ def sync_contacts(
     State semantics:
     - When prior state exists, only contacts with `lastUpdatedDate >= state`
       are fetched (incremental). Override with `full_refresh=true`.
-    - `latest_date` is the max `lastUpdatedDate` seen this run; checkpointed
-      back as the new state so the next run picks up from here.
+    - `latest_date` is the max `lastUpdatedDate` seen this run. It is returned
+      to update(), which saves it as the new cursor only after the whole Search
+      pass and any contact enrichment succeeded. Mid-pass checkpoints flush rows
+      but keep the previous cursor: Search results are not date-ordered, so
+      advancing it early could skip older records on unread pages (and drop
+      queued enrichment work) if the sync failed. A failed sync therefore
+      re-reads the table from its previous cursor; upserts are idempotent.
     """
     log.info("Starting contacts sync...")
 
@@ -240,12 +243,13 @@ def sync_contacts(
             if enrich_config and record_id and should_enrich(a, enrich_config["filter"]):
                 enrich_queue.append(record_id)
 
-            # Intra-table checkpoint so a crash mid-pull doesn't re-fetch from
-            # the previous run's cursor — resume picks up from the latest_date
-            # we've seen so far.
+            # Intra-table checkpoint so Fivetran flushes buffered rows to the
+            # destination instead of holding the whole table in memory.
             if cumulative_state is not None and count % CHECKPOINT_EVERY_N_ROWS == 0:
-                if latest_date:
-                    cumulative_state[STATE_CONTACTS_LAST_UPDATED] = latest_date
+                # Flush the rows written so far, but leave the cursor at the previous
+                # run's value. Search results are not returned in date order, so moving
+                # it forward here could skip older records on pages not read yet if this
+                # sync fails later. update() advances it once the whole pass has succeeded.
                 # Save the progress by checkpointing the state. This is important for ensuring that the sync process can resume
                 # from the correct position in case of next sync or interruptions.
                 # You should checkpoint even if you are not using incremental sync, as it tells Fivetran it is safe to write to destination.
@@ -286,6 +290,13 @@ def sync_companies(configuration: dict, state: dict, search_filter: dict):
     naive "truncate then stream upserts" pattern, which leaves the destination
     with every row soft-deleted if pagination dies partway through.
 
+    Capped queries: the Search API returns at most SEARCH_RESULT_CEILING records
+    per query. When the universe is larger, the buffer is only a subset, and
+    truncating would soft-delete every valid company outside it. In that case the
+    table is NOT truncated; the subset is upserted and nothing is deleted, so
+    companies removed in ZoomInfo are not propagated until the query is narrowed
+    below the ceiling.
+
     Confirmed response fields (from data[].attributes):
       name, website, city, state, country, employeeCount, revenue
 
@@ -300,8 +311,11 @@ def sync_companies(configuration: dict, state: dict, search_filter: dict):
     # connectors instead of raising PAGE_SIZE.
     buffered_rows = []
     company_ids = []
+    search_summary = {}
 
-    for page_results in paginate(configuration, ENDPOINT_COMPANIES, search_filter):
+    for page_results in paginate(
+        configuration, ENDPOINT_COMPANIES, search_filter, search_summary=search_summary
+    ):
         for record in page_results:
             record_id = record.get("id")
             a = record.get("attributes", {})
@@ -325,13 +339,25 @@ def sync_companies(configuration: dict, state: dict, search_filter: dict):
             if record_id:
                 company_ids.append(record_id)
 
-    log.info(f"Companies sync — buffered {len(buffered_rows)} rows; truncating and upserting...")
-
-    # Phase 2: pagination succeeded — now do the destructive swap.
-    # The 'truncate' operation soft-deletes every previously-synced row
+    # Phase 2: pagination succeeded. Only a COMPLETE snapshot may do the destructive
+    # swap. The 'truncate' operation soft-deletes every previously-synced row
     # (marks _fivetran_deleted=TRUE); rows re-upserted below land with
-    # _fivetran_deleted=FALSE, so deletions on the ZoomInfo side propagate.
-    op.truncate(table="companies")
+    # _fivetran_deleted=FALSE, so deletions on the ZoomInfo side propagate. A capped
+    # or otherwise partial snapshot must not truncate, or valid companies outside
+    # it would be deleted.
+    if search_summary.get("complete", True):
+        log.info(
+            f"Companies sync — buffered {len(buffered_rows)} rows; truncating and upserting..."
+        )
+        op.truncate(table="companies")
+    else:
+        log.warning(
+            f"Companies sync — only a partial result set was retrieved "
+            f"(totalResults={search_summary.get('total_results')}, buffered "
+            f"{len(buffered_rows)} rows). Skipping the truncate so valid companies outside "
+            f"this subset are not deleted; upserting only. Companies deleted in ZoomInfo "
+            f"are not removed until the query is narrowed (e.g. a tighter `countries`)."
+        )
     for row in buffered_rows:
         # The 'upsert' operation is used to insert or update data in the destination table.
         # The first argument is the name of the destination table.
@@ -401,8 +427,10 @@ def sync_scoops(
             latest_date = _max_cursor(latest_date, record_date)
 
             if cumulative_state is not None and count % CHECKPOINT_EVERY_N_ROWS == 0:
-                if latest_date:
-                    cumulative_state[STATE_SCOOPS_LAST_UPDATED] = latest_date
+                # Flush the rows written so far, but leave the cursor at the previous
+                # run's value. Search results are not returned in date order, so moving
+                # it forward here could skip older records on pages not read yet if this
+                # sync fails later. update() advances it once the whole pass has succeeded.
                 # Save the progress by checkpointing the state. This is important for ensuring that the sync process can resume
                 # from the correct position in case of next sync or interruptions.
                 # You should checkpoint even if you are not using incremental sync, as it tells Fivetran it is safe to write to destination.
@@ -421,8 +449,10 @@ def get_valid_intent_topics(configuration: dict) -> set:
     Returns a set of valid topic name strings (case-sensitive).
     Returns empty set on any error — caller should skip validation if empty.
     """
+    # Fetched outside the try block so an authentication failure surfaces as itself
+    # instead of being mistaken for a lookup outage.
+    token = get_access_token(configuration)
     try:
-        token = get_access_token(configuration)
         resp = get_with_retry(
             f"{SEARCH_BASE}/gtm/data/v1/lookup/intent-topics", headers=get_headers_get(token)
         )
@@ -436,10 +466,18 @@ def get_valid_intent_topics(configuration: dict) -> set:
             for item in resp.json().get("data", [])
             if item.get("attributes", {}).get("name")
         }
-    except (requests.exceptions.RequestException, ValueError, KeyError, TypeError) as e:
-        # Network failures (RequestException), JSON decode errors (ValueError),
-        # and malformed-payload access errors (KeyError/TypeError). Unexpected
-        # exceptions are allowed to surface rather than be silently swallowed.
+    except (
+        requests.exceptions.RequestException,
+        RuntimeError,
+        ValueError,
+        KeyError,
+        TypeError,
+    ) as e:
+        # Network failures (RequestException), exhausted retries or retryable HTTP
+        # failures (RuntimeError from get_with_retry), JSON decode errors
+        # (ValueError), and malformed-payload access errors (KeyError/TypeError).
+        # This lookup is best-effort — validation is skipped, and the Intent Search
+        # that follows still reports a real outage. Other exceptions surface.
         log.warning(f"Intent topics lookup failed: {e} — skipping validation")
         return set()
 
@@ -526,8 +564,10 @@ def sync_intent(configuration: dict, state: dict, cumulative_state: dict = None)
                 latest_date = _max_cursor(latest_date, record_date)
 
                 if cumulative_state is not None and count % CHECKPOINT_EVERY_N_ROWS == 0:
-                    if latest_date:
-                        cumulative_state[STATE_INTENT_LAST_UPDATED] = latest_date
+                    # Flush the rows written so far, but leave the cursor at the previous
+                    # run's value. Search results are not returned in date order, so moving
+                    # it forward here could skip older records on pages not read yet if this
+                    # sync fails later. update() advances it once the whole pass has succeeded.
                     # Save the progress by checkpointing the state. This is important for ensuring that the sync process can resume
                     # from the correct position in case of next sync or interruptions.
                     # You should checkpoint even if you are not using incremental sync, as it tells Fivetran it is safe to write to destination.
@@ -624,8 +664,10 @@ def sync_news(configuration: dict, state: dict, cumulative_state: dict = None):
                 latest_date = _max_cursor(latest_date, record_date)
 
                 if cumulative_state is not None and count % CHECKPOINT_EVERY_N_ROWS == 0:
-                    if latest_date:
-                        cumulative_state[STATE_NEWS_LAST_UPDATED] = latest_date
+                    # Flush the rows written so far, but leave the cursor at the previous
+                    # run's value. Search results are not returned in date order, so moving
+                    # it forward here could skip older records on pages not read yet if this
+                    # sync fails later. update() advances it once the whole pass has succeeded.
                     # Save the progress by checkpointing the state. This is important for ensuring that the sync process can resume
                     # from the correct position in case of next sync or interruptions.
                     # You should checkpoint even if you are not using incremental sync, as it tells Fivetran it is safe to write to destination.
@@ -869,6 +911,315 @@ def sync_companies_enriched(configuration: dict, company_ids: list):
     log.info(f"Company enrichment complete — {enriched} upserted, {skipped_match} no-match")
 
 
+class _EnrichStream:
+    """
+    One streaming per-company enrichment run with bounded memory.
+
+    Worker threads fetch a company's rows from the per-company enrich endpoint and
+    push them onto a bounded queue. The update() thread, the only thread allowed to
+    call op.upsert and op.checkpoint (SDK constraint), drains the queue and writes
+    the rows, so memory holds at most ENRICH_QUEUE_MAX rows in flight.
+
+    Queue items:
+        dict                                   a row to upsert
+        ("signal", company_id, status, error)  a worker's single final report for
+            one company. status is "ok", "skipped" (stopped early by an abort),
+            "license" (HTTP 403), "error" (an expected fetch failure, with the
+            exception) or "crash" (an unexpected exception escaped; it is read from
+            the worker's future).
+        ("rotated", acknowledged_event)        a worker rotated the refresh token and
+            waits until the update() thread has checkpointed it.
+
+    Outcomes:
+        - License missing (403): warn once, abort the remaining workers, discard
+          queued rows so the table stays empty for this sync, and return normally.
+        - Any other failure: abort the remaining workers, drain and join them, then
+          raise on the update() thread so the sync fails instead of reporting an
+          incomplete enrichment as a success.
+        - An exception on the update() thread (a failed upsert or checkpoint): set
+          the abort flag, cancel queued tasks, keep draining the queue until every
+          worker has exited, then re-raise. No worker is left blocked on a full queue.
+    """
+
+    def __init__(
+        self,
+        configuration: dict,
+        company_ids: list,
+        table_name: str,
+        row_builder,
+        license_label: str,
+        checkpoint_state: dict,
+    ):
+        """Store the run settings and create the shared abort flag and bounded queue."""
+        self.configuration = configuration
+        self.company_ids = company_ids
+        self.table_name = table_name
+        self.row_builder = row_builder
+        self.license_label = license_label
+        self.checkpoint_state = checkpoint_state
+        self.abort = threading.Event()
+        self.rows = queue.Queue(maxsize=ENRICH_QUEUE_MAX)
+        self.total_rows = 0
+        self.companies_reported = 0
+        self.license_missing = False
+        self.failures = []
+
+    def run(self) -> int:
+        """
+        Run the enrichment to completion.
+        Returns:
+            The number of rows upserted, or 0 when the license is missing.
+        Raises:
+            RuntimeError: if any company failed for a reason other than a missing license.
+        """
+        futures = []
+        with ThreadPoolExecutor(max_workers=ENRICH_WORKERS) as pool:
+            set_worker_rotation_handler(self._request_checkpoint)
+            try:
+                for company_id in self.company_ids:
+                    futures.append(pool.submit(self._worker, company_id))
+                self._consume(futures)
+            except BaseException:
+                # Anything that stops this thread (a failed upsert or checkpoint, Ctrl-C)
+                # must still let the workers finish, or they could stay blocked on the
+                # full queue and hang the sync instead of surfacing the original error.
+                self._stop_workers(futures)
+                raise
+            finally:
+                set_worker_rotation_handler(None)
+        return self._finish(futures)
+
+    # ----- worker threads -----
+    def _worker(self, company_id: str):
+        """
+        Thread-pool task: fetch one company's rows, then send exactly one final signal.
+        The signal is sent from a finally block, so the update() thread always hears
+        back. An unexpected exception still propagates into this task's future.
+        Args:
+            company_id: the ZoomInfo company to enrich.
+        """
+        status, error = "crash", None
+        try:
+            status, error = self._fetch_company(company_id)
+        finally:
+            self.rows.put(("signal", company_id, status, error))
+
+    def _fetch_company(self, company_id: str) -> tuple:
+        """
+        Fetch one company's rows and queue them.
+        Args:
+            company_id: the ZoomInfo company to enrich.
+        Returns:
+            (status, error): "ok", "skipped" if aborted before finishing, "license" for
+            HTTP 403, or "error" with the exception for an expected fetch failure.
+        """
+        if self.abort.is_set():
+            return "skipped", None
+        try:
+            for page_results in self.row_builder.paginate(self.configuration, company_id):
+                for record in page_results:
+                    row = self.row_builder.build_row(company_id, record)
+                    if row is not None and not self._queue_row(row):
+                        return "skipped", None
+                if self.abort.is_set():
+                    return "skipped", None
+        except RuntimeError as e:
+            if "[HTTP 403]" in str(e):
+                return "license", None
+            return "error", e
+        except (requests.exceptions.RequestException, ValueError, KeyError, TypeError) as e:
+            return "error", e
+        return "ok", None
+
+    def _queue_row(self, row: dict) -> bool:
+        """
+        Put a row on the bounded queue, giving up if the run is aborted while it is full.
+        Args:
+            row: the destination row to queue.
+        Returns:
+            True if the row was queued, False if the run was aborted first.
+        """
+        while not self.abort.is_set():
+            try:
+                self.rows.put(row, timeout=ENRICH_QUEUE_POLL_SECONDS)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _request_checkpoint(self):
+        """
+        Worker-thread side of a refresh-token rotation: ask the update() thread to
+        checkpoint, and wait until it has. The request is a plain blocking put because
+        the update() thread keeps draining the queue until every worker has exited, so
+        it is always taken. The wait ends early only if the run is aborted.
+        """
+        acknowledged = threading.Event()
+        self.rows.put(("rotated", acknowledged))
+        while not acknowledged.wait(timeout=ENRICH_QUEUE_POLL_SECONDS):
+            if self.abort.is_set():
+                return
+
+    # ----- update() thread -----
+    def _consume(self, futures: list):
+        """
+        Write queued rows and handle worker signals until every company has reported.
+        Waits with a timeout and stops once all workers have exited, so a lost signal
+        cannot hang the sync.
+        Args:
+            futures: the submitted worker tasks.
+        """
+        while self.companies_reported < len(self.company_ids):
+            try:
+                item = self.rows.get(timeout=ENRICH_QUEUE_POLL_SECONDS)
+            except queue.Empty:
+                if all(f.done() for f in futures):
+                    break
+                continue
+            self._handle_item(item)
+        # Items queued between the last timeout and the workers exiting.
+        while True:
+            try:
+                item = self.rows.get_nowait()
+            except queue.Empty:
+                break
+            self._handle_item(item)
+
+    def _handle_item(self, item):
+        """
+        Dispatch one queue item: write a row, checkpoint for a rotation, or record a signal.
+        Args:
+            item: a row dict, ("rotated", event), or ("signal", company_id, status, error).
+        """
+        if isinstance(item, dict):
+            self._write_row(item)
+        elif item[0] == "rotated":
+            self._checkpoint_for_rotation(item[1])
+        else:
+            self._record_signal(item[1], item[2], item[3])
+
+    def _write_row(self, row: dict):
+        """
+        Upsert one queued row, checkpointing every CHECKPOINT_EVERY_N_ROWS rows.
+        Rows are discarded once the run is aborted (missing license or a failure).
+        Args:
+            row: the destination row to write.
+        """
+        if self.abort.is_set():
+            return
+        # op.upsert runs only on the update() thread (SDK constraint); the worker
+        # threads only enqueue rows for this method to write.
+        # The 'upsert' operation is used to insert or update data in the destination table.
+        # The first argument is the name of the destination table.
+        # The second argument is a dictionary containing the record to be upserted.
+        op.upsert(table=self.table_name, data=row)
+        self.total_rows += 1
+        if self.total_rows % CHECKPOINT_EVERY_N_ROWS == 0:
+            # Save the progress by checkpointing the state. This is important for ensuring that the sync process can resume
+            # from the correct position in case of next sync or interruptions.
+            # You should checkpoint even if you are not using incremental sync, as it tells Fivetran it is safe to write to destination.
+            # For large datasets, checkpoint regularly (e.g., every N records) not only at the end.
+            # Learn more about how and where to checkpoint by reading our best practices documentation
+            # (https://fivetran.com/docs/connector-sdk/best-practices#optimizingperformancewhenhandlinglargedatasets).
+            op.checkpoint(state=self.checkpoint_state)
+
+    def _checkpoint_for_rotation(self, acknowledged: threading.Event):
+        """
+        Checkpoint the state holding a refresh token a worker just rotated, then release
+        that worker. The old token is already invalid, so this must not be deferred.
+        Args:
+            acknowledged: the event the waiting worker is blocked on.
+        """
+        # Save the progress by checkpointing the state. This is important for ensuring that the sync process can resume
+        # from the correct position in case of next sync or interruptions.
+        # You should checkpoint even if you are not using incremental sync, as it tells Fivetran it is safe to write to destination.
+        # For large datasets, checkpoint regularly (e.g., every N records) not only at the end.
+        # Learn more about how and where to checkpoint by reading our best practices documentation
+        # (https://fivetran.com/docs/connector-sdk/best-practices#optimizingperformancewhenhandlinglargedatasets).
+        op.checkpoint(state=self.checkpoint_state)
+        acknowledged.set()
+
+    def _record_signal(self, company_id: str, status: str, error):
+        """
+        Record one worker's final report and react to a missing license or a failure.
+        Args:
+            company_id: the company the worker handled.
+            status: "ok", "skipped", "license", "error" or "crash".
+            error: the exception for "error", otherwise None.
+        """
+        self.companies_reported += 1
+        if status == "license":
+            if not self.license_missing:
+                log.warning(
+                    f"{self.license_label} enrichment skipped — 403 Access Denied. "
+                    f"Ensure your ZoomInfo account includes {self.license_label} Enrich."
+                )
+                self.license_missing = True
+            self.abort.set()
+        elif status in ("error", "crash"):
+            if error is not None:
+                log.warning(
+                    f"{self.license_label} enrich failed for companyId={company_id}: {error}"
+                )
+                self.failures.append((company_id, error))
+            self.abort.set()
+        if self.companies_reported % 100 == 0:
+            log.info(
+                f"{self.license_label} enrichment progress: "
+                f"{self.companies_reported}/{len(self.company_ids)} companies"
+            )
+
+    def _stop_workers(self, futures: list):
+        """
+        Stop all workers and unblock any that wait on the queue. Sets the abort flag,
+        cancels tasks that have not started, then keeps emptying the queue, releasing
+        workers that wait for a rotation checkpoint, until every worker has exited.
+        Args:
+            futures: the submitted worker tasks.
+        """
+        self.abort.set()
+        for future in futures:
+            future.cancel()
+        while not all(f.done() for f in futures):
+            try:
+                item = self.rows.get(timeout=ENRICH_QUEUE_POLL_SECONDS)
+            except queue.Empty:
+                continue
+            if isinstance(item, tuple) and item[0] == "rotated":
+                item[1].set()
+
+    def _finish(self, futures: list) -> int:
+        """
+        Decide the outcome once every worker has exited.
+        Args:
+            futures: the submitted worker tasks.
+        Returns:
+            The number of rows upserted, or 0 when the license is missing.
+        Raises:
+            RuntimeError: if any company failed, or workers ended without reporting.
+        """
+        if self.license_missing:
+            return 0
+        failures = list(self.failures)
+        for company_id, future in zip(self.company_ids, futures):
+            if not future.cancelled() and future.exception() is not None:
+                failures.append((company_id, future.exception()))
+        total = len(self.company_ids)
+        if failures:
+            company_id, error = failures[0]
+            raise RuntimeError(
+                f"{self.license_label} enrichment failed for {len(failures)} of {total} "
+                f"companies (first: companyId={company_id}: {error!r}). Rows written "
+                f"before the failure are kept; the next sync fetches this table again."
+            ) from error
+        if self.companies_reported < total:
+            raise RuntimeError(
+                f"{self.license_label} enrichment stopped early: "
+                f"{self.companies_reported} of {total} companies reported."
+            )
+        return self.total_rows
+
+
 def _stream_per_company_enrich(
     configuration: dict,
     company_ids: list,
@@ -878,131 +1229,32 @@ def _stream_per_company_enrich(
     checkpoint_state: dict,
 ):
     """
-    Streaming per-company enrichment with bounded memory.
-
-    Workers fetch a single page from the per-company enrich endpoint at a time,
-    build row dicts via ``row_builder(company_id, record)``, and push them onto
-    a bounded queue. The main thread drains the queue and calls ``op.upsert``
-    on each row, so memory holds at most ENRICH_QUEUE_MAX rows in flight
-    instead of accumulating an entire company's record list per worker.
+    Streaming per-company enrichment with bounded memory. See _EnrichStream for the
+    threading model, the queue protocol and how failures are handled.
 
     Calls ``op.checkpoint(state=checkpoint_state)`` every CHECKPOINT_EVERY_N_ROWS
     successful upserts so Fivetran flushes buffered rows to the destination
     incrementally rather than buffering an entire million-row table in memory.
     Tech/scoops enrich tables don't have their own incremental cursor, so
-    ``checkpoint_state`` is just the cumulative state of preceding tables —
-    the resume semantics belong to those tables, not this one.
+    ``checkpoint_state`` is just the cumulative state of preceding tables, which is
+    also the state that holds a rotated refresh token.
 
-    SDK constraint: ``op.upsert`` and ``op.checkpoint`` only run on the main
-    thread. Workers never call them directly; they only push to the queue.
-
-    Sentinels on the queue (instead of row dicts):
-        ("done", company_id)           — worker finished one company cleanly
-        ("403", company_id)            — license missing; main thread sets the
-                                         abort event and reports the warning
-        ("error", company_id, exc)     — non-403 fetch failure for one company;
-                                         main thread logs and continues
+    Args:
+        configuration: the connector configuration.
+        company_ids: companies to enrich, from the companies Search pass.
+        table_name: destination table for the rows.
+        row_builder: object with ``paginate(configuration, company_id)`` and
+            ``build_row(company_id, record)``.
+        license_label: name used in log and error messages.
+        checkpoint_state: the cumulative state dict to checkpoint.
+    Returns:
+        The number of rows upserted, or 0 when the license is missing.
+    Raises:
+        RuntimeError: if any company fails for a reason other than a missing license.
     """
-    abort = threading.Event()
-    work_queue: queue.Queue = queue.Queue(maxsize=ENRICH_QUEUE_MAX)
-
-    def worker(cid: str):
-        """Fetches one company's enrich rows and pushes them onto the queue.
-
-        Runs in a thread-pool worker. Never calls op.upsert/op.checkpoint
-        directly (SDK constraint — main-thread only); instead enqueues row
-        dicts plus a terminal sentinel: ("done"/"403"/"error", cid[, exc]).
-        """
-        if abort.is_set():
-            work_queue.put(("done", cid))
-            return
-        sent = False
-        try:
-            for page_results in row_builder.paginate(configuration, cid):
-                if abort.is_set():
-                    break
-                for record in page_results:
-                    row = row_builder.build_row(cid, record)
-                    if row is not None:
-                        work_queue.put(row)
-        except RuntimeError as e:
-            if "[HTTP 403]" in str(e):
-                work_queue.put(("403", cid))
-                sent = True
-                return
-            work_queue.put(("error", cid, e))
-            sent = True
-            return
-        except (requests.exceptions.RequestException, ValueError, KeyError, TypeError) as e:
-            work_queue.put(("error", cid, e))
-            sent = True
-            return
-        finally:
-            if not sent:
-                work_queue.put(("done", cid))
-
-    total_rows = 0
-    companies_processed = 0
-    license_missing = False
-    expected_signals = len(company_ids)
-
-    with ThreadPoolExecutor(max_workers=ENRICH_WORKERS) as pool:
-        for cid in company_ids:
-            pool.submit(worker, cid)
-
-        while companies_processed < expected_signals:
-            item = work_queue.get()
-            if isinstance(item, dict):
-                # A missing license means this table must be empty for the sync
-                # (per README). Workers already running in parallel may have
-                # queued rows before abort.set() landed — discard them rather
-                # than partially populating the table, but keep draining the
-                # queue so workers finish cleanly.
-                if license_missing:
-                    continue
-                # op.upsert runs only on the main thread (SDK constraint); the
-                # worker threads only enqueue rows for this loop to write.
-                # The 'upsert' operation is used to insert or update data in the destination table.
-                # The first argument is the name of the destination table.
-                # The second argument is a dictionary containing the record to be upserted.
-                op.upsert(table=table_name, data=item)
-                total_rows += 1
-                if total_rows % CHECKPOINT_EVERY_N_ROWS == 0:
-                    # Save the progress by checkpointing the state. This is important for ensuring that the sync process can resume
-                    # from the correct position in case of next sync or interruptions.
-                    # You should checkpoint even if you are not using incremental sync, as it tells Fivetran it is safe to write to destination.
-                    # For large datasets, checkpoint regularly (e.g., every N records) not only at the end.
-                    # Learn more about how and where to checkpoint by reading our best practices documentation
-                    # (https://fivetran.com/docs/connector-sdk/best-practices#optimizingperformancewhenhandlinglargedatasets).
-                    op.checkpoint(state=checkpoint_state)
-                continue
-            tag = item[0]
-            cid = item[1]
-            if tag == "done":
-                companies_processed += 1
-            elif tag == "403":
-                if not license_missing:
-                    log.warning(
-                        f"{license_label} enrichment skipped — 403 Access Denied. "
-                        f"Ensure your ZoomInfo account includes {license_label} Enrich."
-                    )
-                    license_missing = True
-                    abort.set()
-                companies_processed += 1
-            elif tag == "error":
-                exc = item[2]
-                log.warning(f"{license_label} enrich failed for companyId={cid}: {exc}")
-                companies_processed += 1
-
-            if companies_processed % 100 == 0 and companies_processed > 0:
-                log.info(
-                    f"{license_label} enrichment progress: "
-                    f"{companies_processed}/{expected_signals} companies"
-                )
-
-    if license_missing:
-        return 0
-    return total_rows
+    return _EnrichStream(
+        configuration, company_ids, table_name, row_builder, license_label, checkpoint_state
+    ).run()
 
 
 class _ScoopsEnrichBuilder:

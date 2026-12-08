@@ -74,6 +74,11 @@ ENRICH_WORKERS = 3
 # Workers block on put() when queue is full, providing backpressure.
 ENRICH_QUEUE_MAX = 2000
 
+# How long (seconds) a thread waits on the enrichment queue or a shutdown signal
+# before re-checking whether the run was aborted. Keeps every wait interruptible
+# so a failure on one thread can never leave another blocked forever.
+ENRICH_QUEUE_POLL_SECONDS = 0.5
+
 # Intra-table checkpoint cadence for high-volume streams. Fivetran best
 # practice is ~1K rows or ~10 min per checkpoint — without intermediate
 # checkpoints the entire table buffers in flight and OOMs the runtime.
@@ -83,9 +88,23 @@ CHECKPOINT_EVERY_N_ROWS = 1000
 # Default country filter when the customer leaves `countries` blank.
 DEFAULT_COUNTRY = "United States"
 
+# Management levels ZoomInfo documents for contacts. These are the values the
+# /lookup/management-levels endpoint returns and the Contact Enrich response
+# echoes back in `managementLevel` (a list, e.g. ["Director"]). Used to reject a
+# misspelled `enrich_management_levels` before any credits are spent, because a
+# value that never matches would filter out every enriched contact.
+VALID_MANAGEMENT_LEVELS = (
+    "Board Member",
+    "C Level Exec",
+    "VP Level Exec",
+    "Director",
+    "Manager",
+    "Non Manager",
+)
+
 # Default output fields for Contact Enrichment
 # Note: linkedInUrl is NOT a valid field — LinkedIn data is not available via this API.
-# Note: managementLevel returns a list (e.g. ["C-Level"]) — stored as JSON string.
+# Note: managementLevel returns a list (e.g. ["C Level Exec"]) — stored as JSON string.
 # Note: companyName is nested under company.name in the response, not a top-level field.
 DEFAULT_CONTACT_ENRICH_FIELDS = [
     "firstName",

@@ -9,14 +9,21 @@ incremental "since" predicate. Pure logic — no network calls.
 # For enabling Logs in your connector code
 from fivetran_connector_sdk import Logging as log
 
+# For normalizing management-level text before comparing it.
+import re
+
 # Endpoint paths, tunables, default field lists, and state keys shared across modules.
 from constants import (
     DEFAULT_COUNTRY,
     DEFAULT_CONTACT_ENRICH_FIELDS,
+    VALID_MANAGEMENT_LEVELS,
 )
 
 # Pure value-coercion helpers (int/float/datetime and cursor comparison).
 from transforms import _iso_to_yyyymmdd
+
+# Field the post-enrich management-level filter reads from each enriched contact.
+MANAGEMENT_LEVEL_FIELD = "managementLevel"
 
 
 # ─────────────────────────────────────────────
@@ -42,9 +49,49 @@ def _fields_config(configuration: dict, key: str, defaults: list) -> list:
     return [f.strip() for f in raw.split(",") if f.strip()] if raw else defaults
 
 
+def _normalize_level(value) -> str:
+    """
+    Normalizes a management level for comparison: case-insensitive, with runs of
+    spaces, hyphens, and underscores treated as one space, so "C Level Exec",
+    "c_level_exec", and "C-Level-Exec" compare equal. Distinct levels such as
+    "Manager" and "Non Manager" stay distinct (the comparison is still exact).
+    Args:
+        value: a management level, normally a string.
+    Returns:
+        The normalized lowercase string, or "" for a non-string or blank value.
+    """
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"[\s_-]+", " ", value).strip().lower()
+
+
 # ─────────────────────────────────────────────
 # CONFIGURATION VALIDATION
 # ─────────────────────────────────────────────
+def _validate_management_levels(configuration: dict):
+    """
+    Rejects an `enrich_management_levels` value that names an unknown level.
+    A level that can never match would filter out every enriched contact after
+    the credits for them were already spent, so it is refused up front.
+    Args:
+        configuration: a dictionary that holds the configuration settings for
+            the connector.
+    Raises:
+        ValueError: if any configured level is not one of VALID_MANAGEMENT_LEVELS.
+    """
+    known = {_normalize_level(level) for level in VALID_MANAGEMENT_LEVELS}
+    unknown = [
+        level
+        for level in _list_config(configuration, "enrich_management_levels")
+        if _normalize_level(level) not in known
+    ]
+    if unknown:
+        raise ValueError(
+            f"Invalid enrich_management_levels {unknown}. "
+            f"Valid values: {', '.join(VALID_MANAGEMENT_LEVELS)}"
+        )
+
+
 def validate_configuration(configuration: dict):
     """
     Validate the configuration dictionary to ensure it contains all required
@@ -75,6 +122,7 @@ def validate_configuration(configuration: dict):
                 f"Invalid enrich_filter '{enrich_filter}'. "
                 f"Valid values: {', '.join(sorted(valid_filters))}"
             )
+        _validate_management_levels(configuration)
 
     # intent_topics is capped at 50 by the ZoomInfo API.
     topics = _list_config(configuration, "intent_topics")
@@ -181,6 +229,17 @@ def get_enrich_config(configuration: dict) -> dict:
         configuration, "enrich_output_fields", DEFAULT_CONTACT_ENRICH_FIELDS
     )
 
+    # The management-level filter runs on the enriched response, so the response
+    # must contain the field. A custom `enrich_output_fields` that omits it would
+    # otherwise return contacts with no level, drop every one of them, and still
+    # spend the credits. Request the field whenever the filter is on.
+    if mgmt_levels and MANAGEMENT_LEVEL_FIELD not in output_fields:
+        output_fields = [*output_fields, MANAGEMENT_LEVEL_FIELD]
+        log.info(
+            f"Added '{MANAGEMENT_LEVEL_FIELD}' to the contact enrich output fields — "
+            f"required by enrich_management_levels"
+        )
+
     log.info(
         f"Contact enrichment enabled — filter={enrich_filter}, "
         f"managementLevels={mgmt_levels or 'all'}, "
@@ -225,20 +284,18 @@ def matches_mgmt_level(record_attributes: dict, mgmt_levels: list) -> bool:
     Returns True if the contact's management level is in the customer's
     configured list, or if no filter is set (enrich all levels).
 
-    managementLevel from the Enrich API returns a LIST (e.g. ["C-Level"]),
-    not a string. We check if any configured level matches any value in the list.
+    managementLevel from the Enrich API is a LIST of strings (e.g. ["Director"]),
+    not a single string. The strings are the ZoomInfo management levels listed in
+    VALID_MANAGEMENT_LEVELS ("C Level Exec", "VP Level Exec", ...). We check if any
+    configured level matches any value in the list.
     """
     if not mgmt_levels:
         return True
-    raw = record_attributes.get("managementLevel", [])
+    raw = record_attributes.get(MANAGEMENT_LEVEL_FIELD) or []
     if isinstance(raw, str):
         raw = [raw]
-    contact_levels = [v.lower() for v in raw]
-    # Exact (case-insensitive) match — NOT substring. Substring containment
-    # would treat a configured "Manager" as matching the API value
-    # "Non Manager", enriching extra contacts and spending credits.
-    return any(
-        configured.lower() == contact_level
-        for configured in mgmt_levels
-        for contact_level in contact_levels
-    )
+    contact_levels = {_normalize_level(v) for v in raw}
+    # Exact match after normalizing case and separators — NOT substring.
+    # Substring containment would treat a configured "Manager" as matching the
+    # API value "Non Manager", enriching extra contacts and spending credits.
+    return any(_normalize_level(configured) in contact_levels for configured in mgmt_levels)

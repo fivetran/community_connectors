@@ -60,10 +60,11 @@ _token_cache_lock = threading.Lock()
 
 # The cumulative state dict that update() checkpoints, plus the id of the thread
 # running update(). Rotated refresh tokens are written into this dict so every
-# later op.checkpoint(state=...) persists them. op.checkpoint may only run on
-# the update() thread, so worker threads just write into the dict and the
-# update() thread persists it at its next checkpoint.
-_auth_state = {"state": None, "owner_thread": None}
+# later op.checkpoint(state=...) persists them. op.checkpoint may only run on the
+# update() thread, so when an enrich worker thread rotates the token it calls
+# "worker_rotation_handler" (registered by the enrichment stream), which hands the
+# request to the update() thread and blocks until that thread has checkpointed.
+_auth_state = {"state": None, "owner_thread": None, "worker_rotation_handler": None}
 
 
 # ─────────────────────────────────────────────
@@ -80,6 +81,19 @@ def bind_auth_state(cumulative_state: dict):
     with _token_cache_lock:
         _auth_state["state"] = cumulative_state
         _auth_state["owner_thread"] = threading.get_ident()
+        _auth_state["worker_rotation_handler"] = None
+
+
+def set_worker_rotation_handler(handler):
+    """
+    Register, or clear with None, the callable a worker thread runs after it
+    rotated the refresh token. The handler must block until the update() thread
+    has checkpointed the bound state, so the worker does not fetch more data
+    until the replacement token is persisted.
+    Args:
+        handler: a no-argument callable, or None to unregister.
+    """
+    _auth_state["worker_rotation_handler"] = handler
 
 
 def _fingerprint(token: str) -> str:
@@ -104,10 +118,17 @@ def _current_refresh_token(configuration: dict) -> str:
 
 def _persist_rotated_refresh_token(configuration: dict, new_refresh_token: str):
     """
-    Store the rotated refresh token in the bound state dict and, when running on
-    the update() thread, checkpoint immediately. The previous token is already
-    invalidated by ZoomInfo, so the new one must reach Fivetran state before any
-    long-running work can fail.
+    Store the rotated refresh token in the bound state dict and get it checkpointed
+    before any more data is fetched. The previous token is already invalidated by
+    ZoomInfo, so the new one must reach Fivetran state before work can fail.
+    - On the update() thread: checkpoint immediately.
+    - On a worker thread: op.checkpoint is main-thread only, so run the registered
+      worker rotation handler, which blocks until the update() thread has
+      checkpointed. get_access_token() holds the token lock meanwhile, so other
+      workers wait too and no thread fetches data with an unpersisted token.
+    Args:
+        configuration: the connector configuration (for the seed fingerprint).
+        new_refresh_token: the rotated token returned by ZoomInfo.
     """
     state = _auth_state["state"]
     if state is None:
@@ -122,6 +143,15 @@ def _persist_rotated_refresh_token(configuration: dict, new_refresh_token: str):
         # Learn more about how and where to checkpoint by reading our best practices documentation
         # (https://fivetran.com/docs/connector-sdk/best-practices#optimizingperformancewhenhandlinglargedatasets).
         op.checkpoint(state=state)
+        return
+    handler = _auth_state["worker_rotation_handler"]
+    if handler is None:
+        log.warning(
+            "Refresh token rotated on a worker thread with no handler registered; "
+            "it is saved at the next checkpoint"
+        )
+        return
+    handler()
 
 
 def _handle_refresh_token_in_response(
@@ -417,7 +447,7 @@ def _warn_if_truncated(endpoint: str, total_results) -> bool:
     return False
 
 
-def paginate(configuration: dict, endpoint: str, attributes: dict):
+def paginate(configuration: dict, endpoint: str, attributes: dict, search_summary: dict = None):
     """
     Generator that paginates through ZoomInfo Search results.
 
@@ -427,7 +457,19 @@ def paginate(configuration: dict, endpoint: str, attributes: dict):
     - Response: data[] of {id, type, attributes} resource objects
     - Metadata: meta.page.total (total pages), meta.totalResults
     - Auto-retries once on 401, retries with backoff on 429
+    Args:
+        configuration: the connector configuration.
+        endpoint: the Search endpoint path to paginate.
+        attributes: the JSON:API filter attributes for the request body.
+        search_summary: optional dict the caller passes in to learn whether this pass
+            saw the whole result set. Once the generator is exhausted it holds
+            "total_results" (meta.totalResults, if reported) and "complete", which is
+            False when the query exceeds SEARCH_RESULT_CEILING or MAX_PAGES stopped
+            paging early. A caller that treats the result as a full snapshot, for
+            example one that deletes rows missing from it, must check "complete".
     """
+    if search_summary is not None:
+        search_summary["complete"] = True
     page = 1
     token = get_access_token(configuration)
     body = build_body(endpoint, attributes)
@@ -483,7 +525,11 @@ def paginate(configuration: dict, endpoint: str, attributes: dict):
             # syncs advance the cursor past whatever was fetched, the dropped
             # records are never backfilled on later runs. Warn loudly so the
             # operator knows to narrow the query.
-            _warn_if_truncated(endpoint, total_results)
+            is_truncated = _warn_if_truncated(endpoint, total_results)
+            if search_summary is not None:
+                search_summary["total_results"] = _safe_int(total_results)
+                if is_truncated:
+                    search_summary["complete"] = False
 
         results = payload.get("data", [])
 
@@ -505,6 +551,8 @@ def paginate(configuration: dict, endpoint: str, attributes: dict):
             break
         if MAX_PAGES is not None and page >= MAX_PAGES:
             log.debug(f"{endpoint}: reached MAX_PAGES={MAX_PAGES}, stopping early")
+            if search_summary is not None:
+                search_summary["complete"] = False
             break
 
         page += 1
