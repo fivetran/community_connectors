@@ -1,7 +1,11 @@
-# This pyproject.toml defines connector metadata. The connector has no dependencies beyond the packages
-# pre-installed in the Fivetran environment (fivetran_connector_sdk and requests), so it declares none.
+# This pyproject.toml defines connector metadata and its one dependency. tzdata supplies the time zone database
+# the Los Angeles billing days need on systems without one, such as Windows. fivetran_connector_sdk and requests
+# are pre-installed in the Fivetran environment, so they are not declared.
 
 [project]
 name = "vercel-platform-connector"
 version = "0.1.0"
 description = "Syncs a Vercel team's projects, cron jobs, domains, deployments, activity events and FOCUS billing charges from the Vercel REST API."
+dependencies = [
+  "tzdata==2026.6",
+]

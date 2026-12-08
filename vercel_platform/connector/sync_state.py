@@ -148,6 +148,13 @@ def report_issues(issues: RowIssues):
         )
         log.warning(message)
         op.warning(message)
+    if issues.charges_repeated:
+        message = (
+            f"{issues.charges_repeated} billing charge(s) arrived twice in one day with the same key and "
+            "different values. The row read last was kept, so the day's cost in billing_charge may be low."
+        )
+        log.warning(message)
+        op.warning(message)
     issues.clear()
 
 

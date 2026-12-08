@@ -107,10 +107,11 @@ def _delete_cron(project_id: str, key: str, counts: dict):
 
 def read_team(client, settings: dict) -> dict:
     """
-    Read the team the connection syncs.
+    Read the team the connection syncs. Without team_id, the one team the token reads is used, and every later
+    request is scoped to it: a request without teamId reads the token owner's personal account instead.
 
     Args:
-        client: the paced session
+        client: the paced session, scoped to the team found when no team_id is configured
         settings: the parsed configuration
 
     Returns:
@@ -118,7 +119,7 @@ def read_team(client, settings: dict) -> dict:
 
     Raises:
         VercelAccessError: if the token cannot read the team
-        VercelApiError: if the token reads no team or several and no team_id is configured
+        VercelApiError: if the token reads no team or several and no team_id is configured, or the team has no id
     """
     try:
         if settings["team_id"]:
@@ -135,7 +136,12 @@ def read_team(client, settings: dict) -> dict:
         raise vercel_client.VercelApiError(
             f"The token reads {len(teams)} teams; set team_id to the team this connection syncs"
         )
-    return teams[0]
+    team = teams[0]
+    team_id = team.get("id") if isinstance(team, dict) else None
+    if not isinstance(team_id, str) or not team_id:
+        raise vercel_client.VercelApiError("The team the token reads has no id")
+    client.team_id = team_id
+    return team
 
 
 def sync_team(client, settings: dict, issues: RowIssues, counts: dict):
@@ -217,6 +223,10 @@ def sync_project_domains(client, project_id: str, state: dict, issues, counts: d
                 seen.add(row["name"])
             if cursor is None:
                 break
+            # Commit this page's rows and keys before the next one. The project list's saved position still
+            # points at the page holding this project, so a resume reads the project again from its first
+            # domain page.
+            save_state(state, issues)
     except vercel_client.VercelNotFoundError:
         log.warning(
             f"Project {project_id} was listed and then not found; its domains were skipped"
@@ -228,24 +238,24 @@ def sync_project_domains(client, project_id: str, state: dict, issues, counts: d
     known[:] = current
 
 
-def forget_project(project_id: str, state: dict, counts: dict, mark_deleted: bool):
+def forget_project(project_id: str, state: dict, counts: dict):
     """
-    Drop a project from the saved keys, and mark its rows deleted when the team no longer has it.
+    Mark a project deleted with its cron jobs and domains, and drop its saved keys. Called only once the
+    project's own read answered 404.
+
+    A project the configuration no longer selects is never passed here: its rows and saved keys stay as they
+    are, so the sync that selects it again marks deleted what was removed in the meantime.
 
     Args:
         project_id: the project id
         state: the sync state, updated in place
         counts: rows deleted per table, updated in place
-        mark_deleted: True when a complete project list no longer holds the project and its own read answered
-            404; False when it is still listed and the configuration no longer selects it, so its rows stay
-            as they are
     """
-    if mark_deleted:
-        _delete(PROJECT_TABLE, {"id": project_id}, counts)
-        for key in known_keys(state, PROJECT_CRON_JOB_TABLE, project_id):
-            _delete_cron(project_id, key, counts)
-        for name in known_keys(state, PROJECT_DOMAIN_TABLE, project_id):
-            _delete(PROJECT_DOMAIN_TABLE, {"project_id": project_id, "name": name}, counts)
+    _delete(PROJECT_TABLE, {"id": project_id}, counts)
+    for key in known_keys(state, PROJECT_CRON_JOB_TABLE, project_id):
+        _delete_cron(project_id, key, counts)
+    for name in known_keys(state, PROJECT_DOMAIN_TABLE, project_id):
+        _delete(PROJECT_DOMAIN_TABLE, {"project_id": project_id, "name": name}, counts)
     forget_scope(state, PROJECT_CRON_JOB_TABLE, project_id)
     forget_scope(state, PROJECT_DOMAIN_TABLE, project_id)
     known = known_keys(state, PROJECT_TABLE)
@@ -354,38 +364,77 @@ def _read_list(client, state, table, list_filter, fetch_page, id_of, handle_row,
     return listed, not resumed
 
 
+# What _read_project returns when a read failed in a way that proves nothing about the project
+_UNCONFIRMED = object()
+
+
+def _read_project(client, project_id: str, issues: RowIssues):
+    """
+    Read one project by its id.
+
+    Args:
+        client: the paced session
+        project_id: the project id
+        issues: counts of values and projects the sync could not use
+
+    Returns:
+        The project; None when the API answered 404; _UNCONFIRMED when the read failed any other way or returned
+        another project, which is logged and counted
+    """
+    try:
+        raw = vercel_client.fetch_project(client, project_id)
+        # The endpoint also resolves a project name, so a different project's record says nothing about this one
+        if project_id_of(raw) != project_id:
+            raise RecordLayoutError(f"the read of {project_id} returned another project")
+        return raw
+    except vercel_client.VercelNotFoundError:
+        return None
+    except (vercel_client.VercelApiError, RecordLayoutError) as e:
+        # Anything but the API's own 404 proves nothing, so the project is kept and reported
+        log.warning(f"Project {project_id} could not be confirmed: {e}")
+        issues.projects_unconfirmed += 1
+        return _UNCONFIRMED
+
+
 def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts: dict):
     """
-    Read the team's project list and write each selected project with its cron jobs and domains. After a
-    complete list, read each known or selected project the list left out on its own: one that answers is
-    written, one that answers 404 is marked deleted, and one whose read fails any other way is kept and
-    reported.
+    Write the projects the connection syncs with their cron jobs and domains, and mark deleted the ones the team
+    no longer has.
 
-    Each next page of the project list starts with the last project of the page before it, so a project this
-    sync has already handled is skipped.
+    Without project_ids, the team's project list is read. After a complete list, each saved project the list
+    left out is read on its own: one that answers is written, one that answers 404 is marked deleted, and one
+    whose read fails any other way is kept and reported. Each next page of the project list starts with the
+    last project of the page before it, so a project this sync has already handled is skipped.
+
+    With project_ids, only the configured projects are read, each on its own (refer to
+    _sync_selected_projects).
 
     Args:
         client: the paced session
         settings: the parsed configuration
-        state: the sync state, checkpointed after every page but the last
+        state: the sync state, checkpointed after every page of the list, or after every configured project
         issues: counts of values and projects the sync could not use
         counts: rows written and deleted per table, updated in place
     """
-    selected = settings["project_ids"]
     known = known_keys(state, PROJECT_TABLE)
 
     def handle_project(raw, project_id):
-        if not selected or project_id in selected:
-            upsert_row(PROJECT_TABLE, build_project_row(raw, issues), counts)
-            _remember(known, project_id)
-            sync_cron_jobs(raw, project_id, state, issues, counts)
-            sync_project_domains(client, project_id, state, issues, counts)
+        upsert_row(PROJECT_TABLE, build_project_row(raw, issues), counts)
+        _remember(known, project_id)
+        sync_cron_jobs(raw, project_id, state, issues, counts)
+        sync_project_domains(client, project_id, state, issues, counts)
+
+    if settings["project_ids"]:
+        _sync_selected_projects(
+            client, settings["project_ids"], state, handle_project, issues, counts
+        )
+        return
 
     listed, complete = _read_list(
         client,
         state,
         PROJECT_TABLE,
-        ",".join(sorted(selected)),
+        "",
         lambda cursor: vercel_client.fetch_projects_page(client, cursor),
         project_id_of,
         handle_project,
@@ -395,38 +444,47 @@ def sync_projects(client, settings: dict, state: dict, issues: RowIssues, counts
         return
     listed_ids = set(listed)
     # A project updated while the list was read can move onto a page already read, so the list alone does
-    # not prove a project is gone; only the project's own 404 does. A selected project the list left out is
-    # read the same way, so it is written and not reported as missing.
-    for project_id in list(dict.fromkeys(list(known) + list(selected))):
-        if project_id in listed_ids:
+    # not prove a project is gone; only the project's own 404 does
+    for project_id in [project_id for project_id in known if project_id not in listed_ids]:
+        raw = _read_project(client, project_id, issues)
+        if raw is _UNCONFIRMED:
             continue
-        try:
-            raw = vercel_client.fetch_project(client, project_id)
-            # The endpoint also resolves a project name, so a different project's record says nothing about
-            # this one
-            if project_id_of(raw) != project_id:
-                raise RecordLayoutError(f"the read of {project_id} returned another project")
-            found = True
-        except vercel_client.VercelNotFoundError:
-            found = False
-        except (vercel_client.VercelApiError, RecordLayoutError) as e:
-            # Anything but the API's own 404 proves nothing, so the project is kept and reported
-            log.warning(f"Project {project_id} could not be confirmed: {e}")
-            issues.projects_unconfirmed += 1
+        if raw is None:
+            forget_project(project_id, state, counts)
             continue
-        if not found:
-            if project_id in known:
-                forget_project(project_id, state, counts, mark_deleted=True)
-            if project_id in selected:
-                issues.projects_not_listed += 1
-            continue
-        listed_ids.add(project_id)
         handle_project(raw, project_id)
-    for project_id in list(known):
-        if project_id not in listed_ids:
-            continue
-        if selected and project_id not in selected:
-            forget_project(project_id, state, counts, mark_deleted=False)
+
+
+def _sync_selected_projects(
+    client, selected: list, state: dict, handle_project, issues, counts: dict
+):
+    """
+    Read each configured project on its own, which on a large team takes fewer requests than the project list.
+
+    A configured project that answers 404 is reported and, if it was written before, marked deleted with its
+    cron jobs and domains. Saved projects the configuration no longer selects keep their rows and saved keys.
+    The state is checkpointed after each project.
+
+    Args:
+        client: the paced session
+        selected: the configured project ids
+        state: the sync state, checkpointed after every project
+        handle_project: writes a project with its cron jobs and domains
+        issues: counts of values and projects the sync could not use
+        counts: rows written and deleted per table, updated in place
+    """
+    known = known_keys(state, PROJECT_TABLE)
+    # A list read saved under the configuration without project_ids belongs to that configuration
+    state[LIST_PROGRESS_STATE].pop(PROJECT_TABLE, None)
+    for project_id in selected:
+        raw = _read_project(client, project_id, issues)
+        if raw is None:
+            issues.projects_not_listed += 1
+            if project_id in known:
+                forget_project(project_id, state, counts)
+        elif raw is not _UNCONFIRMED:
+            handle_project(raw, project_id)
+        save_state(state, issues)
 
 
 def sync_domains(client, state: dict, issues: RowIssues, counts: dict):

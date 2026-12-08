@@ -119,9 +119,17 @@ def sync_billing(client, settings: dict, state: dict, now: datetime, issues: Row
     """
     for day in billing_days(settings, state, now):
         next_day = day + timedelta(days=1)
+        # Rows of this day by charge_id. Two different rows under one key would leave only the second in the
+        # destination, so that is reported.
+        day_rows = {}
         for raw in vercel_client.fetch_billing_charges(
             client, day.isoformat(), next_day.isoformat()
         ):
-            upsert_row(BILLING_CHARGE_TABLE, build_billing_charge_row(raw, issues), counts)
+            row = build_billing_charge_row(raw, issues)
+            earlier = day_rows.get(row["charge_id"])
+            if earlier is not None and earlier != row:
+                issues.charges_repeated += 1
+            day_rows[row["charge_id"]] = row
+            upsert_row(BILLING_CHARGE_TABLE, row, counts)
         state[BILLING_STATE]["resume_from"] = next_day.isoformat()
         save_state(state, issues)

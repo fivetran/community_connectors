@@ -91,6 +91,7 @@ class RowIssues:
         self.projects_not_listed = 0
         self.deployment_projects_not_found = 0
         self.projects_unconfirmed = 0
+        self.charges_repeated = 0
 
 
 def _count(issues):
@@ -506,10 +507,16 @@ def build_cron_job_rows(raw_project: dict, issues=None) -> tuple:
         or schedule, None for one without a path)
 
     Raises:
-        RecordLayoutError: if the definitions are not a list
+        RecordLayoutError: if crons is present and not an object, or its definitions are not a list
     """
     project_id = _require_id(raw_project, "id", "a project")
-    definitions = _mapping(raw_project.get("crons")).get("definitions")
+    crons = raw_project.get("crons")
+    if crons is None:
+        return [], []
+    # Read as an empty object, a malformed value would mark every saved cron job of the project deleted
+    if not isinstance(crons, dict):
+        raise RecordLayoutError(f"Project {project_id} has crons that are not an object")
+    definitions = crons.get("definitions")
     if definitions is None:
         return [], []
     if not isinstance(definitions, list):
@@ -685,10 +692,12 @@ def charge_key_parts(raw: dict) -> tuple:
         raw: a FOCUS row from /v1/billing/charges
 
     Returns:
-        The values in a fixed order; Tags.ProjectId stands in for "ProjectId"
+        The values in a fixed order; Tags.ProjectId stands in for "ProjectId", and ChargePeriodStart is the
+        parsed time in UTC, so a change in how the API writes the timestamp keeps every charge's key
 
     Raises:
-        RecordLayoutError: if a part is present and is not text, so two different charges could not share a key
+        RecordLayoutError: if a part is present and is not text, so two different charges could not share a key,
+            or ChargePeriodStart is not a timestamp with a time zone
     """
     tags = _mapping(raw.get("Tags"))
     parts = []
@@ -696,6 +705,12 @@ def charge_key_parts(raw: dict) -> tuple:
         value = tags.get(field) if field == "ProjectId" else raw.get(field)
         if value is not None and not isinstance(value, str):
             raise RecordLayoutError(f"A billing charge has a {field} that is not text")
+        if field == "ChargePeriodStart" and value is not None:
+            value = parse_timestamp(value)
+            if value is None:
+                raise RecordLayoutError(
+                    "A billing charge has a ChargePeriodStart that is not a timestamp"
+                )
         parts.append(value)
     return tuple(parts)
 

@@ -359,7 +359,8 @@ def rows_from_body(body: dict, key: str, label: str) -> list:
 
 def next_cursor(body: dict, rows: list, page_size: int, cursor, label: str):
     """
-    Read and check pagination.next of a list that ends with a page carrying no next.
+    Read and check pagination.next of a list that ends with a page carrying no next. A page that carries a next
+    is followed, whatever its length.
 
     A malformed pagination object is never read as "no further page": that would end the list early, and the
     rows after it would look deleted.
@@ -390,11 +391,12 @@ def next_cursor(body: dict, rows: list, page_size: int, cursor, label: str):
         if len(rows) >= page_size:
             raise VercelApiError(f"{label}: a full page came back without a next cursor")
         return None
-    if len(rows) < page_size:
-        # A short page is the last one whatever it says, so a cursor that points back cannot loop
-        return None
     if cursor is not None and str(value) == str(cursor):
         raise VercelApiError(f"{label}: the API returned the same cursor twice")
+    if len(rows) < page_size:
+        # Not seen in testing: every short page ended its list without a next. The cursor is followed rather
+        # than read as the end, because the rows after it would then be marked deleted.
+        log.warning(f"{label}: a short page carried a next cursor, so the next page is read too")
     return value
 
 
