@@ -1987,7 +1987,7 @@ def _apply_record(
     sql_redo = record.get("sql_redo") or ""
 
     if not sql_redo.strip():
-        log.fine(
+        log.debug(
             f"Skipping empty SQL_REDO for {schema}.{table_name} "
             f"(operation={operation}, SCN={record.get('scn')})"
         )
