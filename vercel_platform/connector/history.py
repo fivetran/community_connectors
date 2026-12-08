@@ -165,10 +165,11 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                 save_state(state, issues)
                 break
             if next_until is vercel_client.UNCLEAR_END:
-                # The window may go on past this page. The saved newest time does not move, so the next sync's
-                # window starts at or before this one's start instead of skipping what this one could not reach.
+                # The window may go on past this page. It is kept with its start and read again from its newest
+                # end by the next sync, so nothing this one could not reach is skipped and the saved newest time
+                # does not move until the window completes.
                 issues.reads_ended_unconfirmed += 1
-                entry.pop("window")
+                window["until"] = None
                 save_state(state, issues)
                 break
             vercel_client.check_new_cursor(

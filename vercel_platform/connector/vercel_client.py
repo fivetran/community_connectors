@@ -359,9 +359,8 @@ def rows_from_body(body: dict, key: str, label: str) -> list:
 
 # What next_cursor returns for a short page whose next names the position the page was read from. The page may
 # be the last one or may have been trimmed, and following the cursor would return it again, so the caller writes
-# the page, ends the read and treats it as incomplete: nothing is marked deleted, the next sync reads the list again
-# from its first page, and a deployment window is read again from deployment_lookback_hours before the newest
-# deployment saved by an earlier sync (deployment_history_days back when there is none).
+# the page, ends the read and treats it as incomplete: nothing is marked deleted, the next sync reads a list again
+# from its first page, and a deployment window again from its newest end down to the same start.
 UNCLEAR_END = object()
 
 
