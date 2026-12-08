@@ -807,7 +807,7 @@ def _normalise_datetime_literal(literal: str, fmt: str | None = None) -> str:
     stored with a mangled value.
     """
     literal = literal.strip()
-    iso_fmt = fmt is None or fmt.upper().startswith(("YYYY-MM-DD", "RRRR-MM-DD"))
+    iso_fmt = fmt is None or fmt.upper().startswith(("YYYY-MM-DD", "RRRR-MM-DD", "SYYYY-MM-DD"))
     m = _ISO_TS_RE.fullmatch(literal)
     if m and iso_fmt:
         # ISO-shaped literal (LogMiner's default rendering): no format translation needed.
