@@ -153,8 +153,10 @@ def report_issues(issues: RowIssues):
     if issues.reads_ended_unconfirmed:
         message = (
             f"{issues.reads_ended_unconfirmed} list read(s) ended on a short page whose next cursor named the "
-            "page's own position (the connector log names each list). Its rows were written and nothing was "
-            "marked deleted from it. The next sync reads it again (refer to the README's Pagination section)."
+            "page's own position (the connector log names each one). Their rows were written and nothing was "
+            "marked deleted from them. The next sync reads each list again from its first page. A deployment "
+            "window ends as it does after a 404: when no newest deployment was saved for it, deployments it had "
+            "not reached may not be read (refer to the README's Pagination section)."
         )
         log.warning(message)
         op.warning(message)
