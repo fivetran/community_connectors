@@ -92,6 +92,7 @@ class RowIssues:
         self.deployment_projects_not_found = 0
         self.projects_unconfirmed = 0
         self.charges_repeated = 0
+        self.reads_ended_unconfirmed = 0
 
 
 def _count(issues):

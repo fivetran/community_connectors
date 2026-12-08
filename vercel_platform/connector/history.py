@@ -164,10 +164,17 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                 entry.pop("window")
                 save_state(state, issues)
                 break
+            if next_until is vercel_client.UNCLEAR_END:
+                # The window may go on past this page. The saved position does not move, so the next sync reads
+                # the window again instead of skipping what this one could not reach.
+                issues.reads_ended_unconfirmed += 1
+                entry.pop("window")
+                save_state(state, issues)
+                break
             vercel_client.check_new_cursor(
                 followed,
                 next_until,
-                "deployments" if project_id is None else f"deployments of {project_id}",
+                "deployments" if project_id is None else f"deployments of project {project_id}",
             )
             window["until"] = next_until
             # The next page can repeat only deployments of this page, those of the edge's millisecond

@@ -357,10 +357,16 @@ def rows_from_body(body: dict, key: str, label: str) -> list:
     return rows
 
 
+# What next_cursor returns for a short page whose next names the position the page was read from. The page may
+# be the last one or may have been trimmed, and following the cursor would return it again, so the caller writes
+# the page, ends the read and treats it as incomplete: nothing is marked deleted and no saved position moves.
+UNCLEAR_END = object()
+
+
 def next_cursor(body: dict, rows: list, page_size: int, cursor, label: str):
     """
     Read and check pagination.next of a list that ends with a page carrying no next. A page that carries a next
-    is followed, whatever its length.
+    is followed, whatever its length, unless a short page names the position it was read from (UNCLEAR_END).
 
     A malformed pagination object is never read as "no further page": that would end the list early, and the
     rows after it would look deleted.
@@ -373,11 +379,12 @@ def next_cursor(body: dict, rows: list, page_size: int, cursor, label: str):
         label: what was fetched, for error messages
 
     Returns:
-        The cursor for the next page, or None when this page is the last
+        The cursor for the next page, None when this page is the last, or UNCLEAR_END when a short page names
+        the position it was read from
 
     Raises:
         VercelApiError: if pagination is missing or not an object, next is not a whole number, text or null, a
-            full page carries no next, or the API returned the cursor it was just given
+            full page carries no next, or a full page names the cursor it was just given
     """
     pagination = body.get("pagination")
     if not isinstance(pagination, dict):
@@ -392,6 +399,11 @@ def next_cursor(body: dict, rows: list, page_size: int, cursor, label: str):
             raise VercelApiError(f"{label}: a full page came back without a next cursor")
         return None
     if cursor is not None and str(value) == str(cursor):
+        if len(rows) < page_size:
+            log.warning(
+                f"{label}: a short page named the position it was read from; the read ends unconfirmed"
+            )
+            return UNCLEAR_END
         raise VercelApiError(f"{label}: the API returned the same cursor twice")
     if len(rows) < page_size:
         # Not seen in testing: every short page ended its list without a next. The cursor is followed rather

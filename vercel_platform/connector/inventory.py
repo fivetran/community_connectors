@@ -224,6 +224,10 @@ def sync_project_domains(client, project_id: str, state: dict, issues, counts: d
                 seen.add(row["name"])
             if cursor is None:
                 break
+            if cursor is vercel_client.UNCLEAR_END:
+                # The domains may go on past this page, so none is marked deleted and every saved key stays
+                issues.reads_ended_unconfirmed += 1
+                return
             vercel_client.check_new_cursor(followed, cursor, f"domains of project {project_id}")
             # Commit this page's rows and keys before the next one. The project list's saved position still
             # points at the page holding this project, so a resume reads the project again from its first
@@ -356,6 +360,11 @@ def _read_list(client, state, table, list_filter, fetch_page, id_of, handle_row,
                 listed_set.add(record_id)
         if next_cursor is None:
             break
+        if next_cursor is vercel_client.UNCLEAR_END:
+            # The list may go on past this page, so this read marks nothing deleted; the next sync starts over
+            issues.reads_ended_unconfirmed += 1
+            state[LIST_PROGRESS_STATE].pop(table, None)
+            return listed, False
         vercel_client.check_new_cursor(followed, next_cursor, table)
         cursor = next_cursor
         state[LIST_PROGRESS_STATE][table] = {

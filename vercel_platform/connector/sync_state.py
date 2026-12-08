@@ -150,6 +150,14 @@ def report_issues(issues: RowIssues):
         )
         log.warning(message)
         op.warning(message)
+    if issues.reads_ended_unconfirmed:
+        message = (
+            f"{issues.reads_ended_unconfirmed} list read(s) ended on a short page whose next cursor named the "
+            "page's own position. Its rows were written, but nothing was marked deleted from it and no saved "
+            "position moved; the next sync reads it again."
+        )
+        log.warning(message)
+        op.warning(message)
     if issues.charges_repeated:
         message = (
             f"{issues.charges_repeated} billing charge(s) arrived twice in one day with the same key and "
