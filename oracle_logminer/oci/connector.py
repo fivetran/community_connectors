@@ -689,7 +689,7 @@ _UNISTR_RE = re.compile(r"""UNISTR\s*\(\s*'(.*)'\s*\)""", re.IGNORECASE | re.DOT
 _EMPTY_LOB_RE = re.compile(r"""EMPTY_(?:CLOB|BLOB)\s*\(\s*\)""", re.IGNORECASE)
 _NUMBER_RE = re.compile(r"""[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?|[+-]?(?:inf|nan)""", re.I)
 _ISO_TS_RE = re.compile(
-    r"""(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})?(?:\s+\S+)?""",
+    r"""(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})?""",
 )
 _PLACEHOLDER_COL_RE = re.compile(r"""COL\s*\d+""", re.IGNORECASE)
 
