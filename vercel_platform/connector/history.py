@@ -120,6 +120,8 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
         # a sync that resumes later writes them again, so a deployment whose state changed in between gets
         # its newer state.
         previous_page_ids = set()
+        # Cursors this run has followed in the window; one the API returns again fails the sync, not a loop
+        followed = set()
         while True:
             try:
                 rows, next_until = vercel_client.fetch_deployments_page(
@@ -162,6 +164,7 @@ def sync_deployments(client, settings: dict, state: dict, now_ms: int, issues: R
                 entry.pop("window")
                 save_state(state, issues)
                 break
+            vercel_client.check_new_cursor(followed, next_until, "deployments")
             window["until"] = next_until
             # The next page can repeat only deployments of this page, those of the edge's millisecond
             previous_page_ids = {raw["uid"] for raw in rows if isinstance(raw.get("uid"), str)}

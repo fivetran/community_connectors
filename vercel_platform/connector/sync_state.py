@@ -4,7 +4,8 @@ The state holds one dictionary per key. Every checkpoint writes the whole state,
 
 KNOWN_STATE holds the keys of every row a delete-tracked table has written and not yet marked deleted. A key is
 added the moment its row is upserted, before the next checkpoint, so a sync that fails partway still remembers
-every row it wrote. A key leaves only when its row is marked deleted after a complete list.
+every row it wrote. A key leaves only when its row is marked deleted: after a complete list, or once a project's own
+read answers 404.
 """
 
 # For enabling Logs in your connector code
@@ -115,15 +116,16 @@ def report_issues(issues: RowIssues):
         op.warning(message)
     if issues.projects_not_found:
         message = (
-            f"Skipped the domains of {issues.projects_not_found} project(s) the API listed and then reported "
-            "as not found. The next sync reads the project list again."
+            f"Skipped the domains of {issues.projects_not_found} project(s) the API returned and then reported "
+            "as not found. The next sync reads each of them again."
         )
         log.warning(message)
         op.warning(message)
     if issues.cron_definitions_skipped:
         message = (
-            f"Skipped {issues.cron_definitions_skipped} cron definition(s) without a path or schedule. A saved "
-            "cron job they could match was not marked deleted on this sync."
+            f"Skipped {issues.cron_definitions_skipped} cron definition(s) without a path or schedule, or cron "
+            "values that are not an object or list. A saved cron job they could match was not marked deleted on "
+            "this sync."
         )
         log.warning(message)
         op.warning(message)
@@ -136,8 +138,8 @@ def report_issues(issues: RowIssues):
         op.warning(message)
     if issues.projects_unconfirmed:
         message = (
-            f"{issues.projects_unconfirmed} project(s) missing from the project list could not be confirmed "
-            "with their own read, so they were neither written nor marked deleted. The next sync tries again."
+            f"{issues.projects_unconfirmed} project(s) could not be confirmed with their own read, so they were "
+            "neither written nor marked deleted. The next sync tries again."
         )
         log.warning(message)
         op.warning(message)

@@ -1,10 +1,10 @@
 """The team, its projects with their cron jobs and domains, and the team's domains.
 
 These lists are read in full on every sync. A row the connector wrote is marked deleted once a complete list no
-longer holds it, and a project only after its own read also answers 404. A list is complete when one sync read
-every page of it: the project list and the team domain list are checkpointed after every page, and a sync that
-continues an interrupted list writes rows but marks none deleted, because its pages come from two different
-moments.
+longer holds it, and a project only after its own read answers 404. With project_ids, each configured project is
+read on its own instead of the project list. A list is complete when one sync read every page of it: the project
+list and the team domain list are checkpointed after every page, and a sync that continues an interrupted list
+writes rows but marks none deleted, because its pages come from two different moments.
 """
 
 # The paced, retrying client for the Vercel REST API
@@ -194,9 +194,9 @@ def sync_project_domains(client, project_id: str, state: dict, issues, counts: d
     """
     Write a project's domains and, once every page is read, mark deleted the ones the list no longer holds.
 
-    A project deleted after the project list was read answers HTTP 404. Its domains are skipped and counted for a
-    dashboard warning, and the keys of any domain already written stay saved, so a later sync marks them
-    deleted once the project list no longer holds the project and its own read answers 404.
+    A project deleted after it was read answers HTTP 404. Its domains are skipped and counted for a dashboard
+    warning, and the keys of any domain already written stay saved, so a later sync marks them deleted once the
+    project's own read answers 404.
 
     Args:
         client: the paced session
@@ -208,6 +208,7 @@ def sync_project_domains(client, project_id: str, state: dict, issues, counts: d
     known = known_keys(state, PROJECT_DOMAIN_TABLE, project_id)
     current = []
     seen = set()
+    followed = set()
     cursor = None
     try:
         while True:
@@ -223,14 +224,13 @@ def sync_project_domains(client, project_id: str, state: dict, issues, counts: d
                 seen.add(row["name"])
             if cursor is None:
                 break
+            vercel_client.check_new_cursor(followed, cursor, f"domains of project {project_id}")
             # Commit this page's rows and keys before the next one. The project list's saved position still
             # points at the page holding this project, so a resume reads the project again from its first
             # domain page.
             save_state(state, issues)
     except vercel_client.VercelNotFoundError:
-        log.warning(
-            f"Project {project_id} was listed and then not found; its domains were skipped"
-        )
+        log.warning(f"Project {project_id} was read and then not found; its domains were skipped")
         issues.projects_not_found += 1
         return
     for name in [name for name in known if name not in current]:
@@ -335,11 +335,14 @@ def _read_list(client, state, table, list_filter, fetch_page, id_of, handle_row,
     # millisecond), so a record this sync has handled is skipped. Kept for this run only: a list that resumes
     # writes the records its first page repeats again.
     handled = set()
+    # Cursors this read has followed; one the API returns again fails the read instead of looping
+    followed = set()
     while True:
         rows, next_cursor, refused = _fetch_page(fetch_page, cursor, cursor_is_saved, table)
         if refused:
             listed, listed_set, cursor, resumed, handled = [], set(), None, False, set()
             cursor_is_saved = False
+            followed = set()
             continue
         cursor_is_saved = False
         for raw in rows:
@@ -353,11 +356,13 @@ def _read_list(client, state, table, list_filter, fetch_page, id_of, handle_row,
                 listed_set.add(record_id)
         if next_cursor is None:
             break
+        vercel_client.check_new_cursor(followed, next_cursor, table)
         cursor = next_cursor
         state[LIST_PROGRESS_STATE][table] = {
             "filter": list_filter,
             "cursor": cursor,
-            "listed": listed,
+            # A copy: a checkpoint taken while this page's projects are read must not save ids beyond the cursor
+            "listed": list(listed),
         }
         save_state(state, issues)
     state[LIST_PROGRESS_STATE].pop(table, None)

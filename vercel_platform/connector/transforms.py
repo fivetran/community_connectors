@@ -267,6 +267,33 @@ def _format(moment: datetime) -> str:
     return moment.strftime(__TIMESTAMP_FORMAT)
 
 
+def _parse_rfc3339(value):
+    """
+    Parse an RFC 3339 timestamp, as the billing endpoint sends them, to an aware UTC datetime.
+
+    Args:
+        value: text such as 2026-01-15T08:00:00.000Z
+
+    Returns:
+        The time in UTC, or None when the value is not a timestamp with a time zone, or falls outside the years a
+        datetime can hold
+    """
+    # datetime.fromisoformat reads exactly six fraction digits on every supported Python version
+    text = __FRACTION_PATTERN.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), value.strip(), 1)
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError:
+        return None
+
+
 def parse_timestamp(value, issues=None):
     """
     Normalize an RFC 3339 timestamp, as the billing endpoint sends them, to UTC.
@@ -284,24 +311,31 @@ def parse_timestamp(value, issues=None):
     if not isinstance(value, str):
         _count(issues)
         return None
-    # datetime.fromisoformat reads exactly six fraction digits on every supported Python version
-    text = __FRACTION_PATTERN.sub(lambda m: "." + m.group(1)[:6].ljust(6, "0"), value.strip(), 1)
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
+    parsed = _parse_rfc3339(value)
+    if parsed is None:
         _count(issues)
         return None
-    if parsed.tzinfo is None:
-        _count(issues)
+    return _format(parsed)
+
+
+def _charge_start_key(value: str):
+    """
+    Write a charge's start time the one way charge_id hashes it.
+
+    Args:
+        value: ChargePeriodStart as the API sent it
+
+    Returns:
+        The UTC time as YYYY-MM-DDTHH:MM:SS.mmmZ, the form the API sends today, so the key of a charge stays
+        the same whatever form the API sends later (six fraction digits when the time has a part of a
+        millisecond); None when the value is not a timestamp with a time zone
+    """
+    parsed = _parse_rfc3339(value)
+    if parsed is None:
         return None
-    try:
-        return _format(parsed.astimezone(timezone.utc))
-    except OverflowError:
-        # The UTC time falls outside the years a datetime can hold
-        _count(issues)
-        return None
+    if parsed.microsecond % 1000:
+        return parsed.strftime(__TIMESTAMP_FORMAT_WITH_FRACTION)
+    return parsed.strftime("%Y-%m-%dT%H:%M:%S.") + f"{parsed.microsecond // 1000:03d}Z"
 
 
 def ms_timestamp(value, issues=None):
@@ -506,21 +540,21 @@ def build_cron_job_rows(raw_project: dict, issues=None) -> tuple:
         (one row per definition without duplicates, the path of each definition skipped because it has no path
         or schedule, None for one without a path)
 
-    Raises:
-        RecordLayoutError: if crons is present and not an object, or its definitions are not a list
+    A crons value that is not an object, or definitions that are not a list, is returned as one skipped
+    definition without a path, so none of the project's saved cron jobs is marked deleted.
     """
     project_id = _require_id(raw_project, "id", "a project")
     crons = raw_project.get("crons")
     if crons is None:
         return [], []
-    # Read as an empty object, a malformed value would mark every saved cron job of the project deleted
-    if not isinstance(crons, dict):
-        raise RecordLayoutError(f"Project {project_id} has crons that are not an object")
-    definitions = crons.get("definitions")
-    if definitions is None:
+    definitions = crons.get("definitions") if isinstance(crons, dict) else None
+    if isinstance(crons, dict) and definitions is None:
         return [], []
+    # Read as no cron jobs, a malformed value would mark every saved cron job of the project deleted; failing
+    # the sync would stop every table after this project. The project's cron jobs are skipped instead, which
+    # keeps all of its saved ones (a skipped definition without a path protects them all).
     if not isinstance(definitions, list):
-        raise RecordLayoutError(f"Project {project_id} has cron definitions that are not a list")
+        return [], [None]
     rows = {}
     skipped = []
     for definition in definitions:
@@ -693,11 +727,11 @@ def charge_key_parts(raw: dict) -> tuple:
 
     Returns:
         The values in a fixed order; Tags.ProjectId stands in for "ProjectId", and ChargePeriodStart is the
-        parsed time in UTC, so a change in how the API writes the timestamp keeps every charge's key
+        parsed time written one fixed way (refer to _charge_start_key), so a change in how the API writes the
+        timestamp keeps every charge's key
 
     Raises:
-        RecordLayoutError: if a part is present and is not text, so two different charges could not share a key,
-            or ChargePeriodStart is not a timestamp with a time zone
+        RecordLayoutError: if a part is present and is not text, so two different charges could not share a key
     """
     tags = _mapping(raw.get("Tags"))
     parts = []
@@ -706,11 +740,9 @@ def charge_key_parts(raw: dict) -> tuple:
         if value is not None and not isinstance(value, str):
             raise RecordLayoutError(f"A billing charge has a {field} that is not text")
         if field == "ChargePeriodStart" and value is not None:
-            value = parse_timestamp(value)
-            if value is None:
-                raise RecordLayoutError(
-                    "A billing charge has a ChargePeriodStart that is not a timestamp"
-                )
+            # A start that is not a timestamp with a time zone keeps its text, as every key did before, so one
+            # such row does not stop billing; the column is written as null and counted
+            value = _charge_start_key(value) or value
         parts.append(value)
     return tuple(parts)
 
