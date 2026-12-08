@@ -387,7 +387,17 @@ def sync_consumption(
         else:
             # The window is read again in full by the next sync, so no page position of it is kept
             entry = saved_map(state[CONSUMPTION_STATE], table)
-            if "page" in entry:
+            if saved_next is None and (
+                entry.get("project_filter") != project_filter or "next" not in entry
+            ):
+                # A first read that stops moving saves its start, so the next sync reads again from that start
+                # and not from the configured lookback before its own day, which would skip the oldest buckets
+                state[CONSUMPTION_STATE][table] = {
+                    "next": first_start.strftime(__STATE_TIME_FORMAT),
+                    "project_filter": project_filter,
+                    "read_at": current_bucket.strftime(__STATE_TIME_FORMAT),
+                }
+            elif "page" in entry:
                 state[CONSUMPTION_STATE][table] = {k: v for k, v in entry.items() if k != "page"}
         save_state(state, issues)
         start = window_end
