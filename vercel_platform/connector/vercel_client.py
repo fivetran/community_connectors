@@ -392,10 +392,6 @@ def next_cursor(body: dict, rows: list, page_size: int, cursor, label: str):
             raise VercelApiError(f"{label}: a full page came back without a next cursor")
         return None
     if cursor is not None and str(value) == str(cursor):
-        if len(rows) < page_size:
-            # A short page holds everything left at its position, so a next that points back at that position
-            # has nothing after it
-            return None
         raise VercelApiError(f"{label}: the API returned the same cursor twice")
     if len(rows) < page_size:
         # Not seen in testing: every short page ended its list without a next. The cursor is followed rather
