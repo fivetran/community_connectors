@@ -31,7 +31,7 @@ __REQUEST_TIMEOUT_SECONDS = 60  # Timeout for each API request in seconds
 # Constants for retry behavior
 __MAX_RETRIES = 5  # Attempts per request before the sync fails
 __BACKOFF_BASE_SECONDS = 2  # First retry delay in seconds, doubled on every attempt
-__BACKOFF_MAX_SECONDS = 60  # Upper bound for a single retry delay in seconds
+__BACKOFF_MAX_SECONDS = 60  # Upper bound for a calculated backoff delay in seconds
 __RATE_LIMIT_STATUS_CODE = (
     429  # HTTP status code that Taskade returns when a client is rate limited
 )
@@ -359,9 +359,11 @@ def wait_before_retry(attempt: int, reason: str, retry_after_seconds: int = None
     """
     if attempt >= __MAX_RETRIES:
         return
+    # A wait time sent by the server is a minimum, so it is used in full. The cap applies only
+    # to the calculated exponential backoff.
     delay_seconds = min(__BACKOFF_BASE_SECONDS * (2 ** (attempt - 1)), __BACKOFF_MAX_SECONDS)
     if retry_after_seconds is not None:
-        delay_seconds = min(retry_after_seconds, __BACKOFF_MAX_SECONDS)
+        delay_seconds = retry_after_seconds
     log.warning(f"{reason}. Retrying in {delay_seconds}s (attempt {attempt}/{__MAX_RETRIES})")
     time.sleep(delay_seconds)
 

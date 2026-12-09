@@ -83,7 +83,7 @@ Each record is upserted as it arrives. At the start of each sync, the connector 
 ## Error handling
 Refer to `fetch_json()`, `wait_before_retry()` and `raise_permanent_error()`.
 
-- Rate limits - HTTP 429 is retried after the number of seconds in the `RateLimit-Reset` or `Retry-After` header, up to 60 seconds.
+- Rate limits - HTTP 429 is retried after the number of seconds in the `RateLimit-Reset` or `Retry-After` header. A server error that sends `Retry-After` waits for that time too.
 - Transient errors - HTTP 5xx responses, timeouts and connection errors are retried with exponential backoff (2, 4, 8 and 16 seconds), up to 5 attempts.
 - Authentication errors - HTTP 401 fails the sync at once with a message that points to the `access_token` value.
 - Missing access - HTTP 403 or 404 on a folder or project skips that folder or project and logs a warning.
