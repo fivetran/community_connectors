@@ -42,7 +42,7 @@ fivetran init --template toast
 - Each endpoint tracks and advances its own independent cursor, so endpoints catch up independently instead of waiting on the slowest one
 - Automatically handles nested JSON structures and normalizes them into relational tables, including Toast modifiers that are themselves modified by other modifiers (recursed to arbitrary depth)
 - Includes incremental sync via time-based windowing and state checkpointing
-- Graceful handling of rate limits, authentication, and transient API errors (5xx responses retry with exponential backoff)
+- Graceful handling of rate limits, authentication, and transient API errors (5xx responses and connection-level failures retry with exponential backoff)
 - Supports voids, deletions, and nested child entities
 - Refreshes the Toast session token on demand and pushes it to this connection's own Fivetran configuration via the REST API, deferred until after each sync's data is pulled and checkpointed so a push failure never costs a sync its data
 
@@ -121,6 +121,7 @@ The connector performs the following actions for each key aspect:
 - Retries once on 409 Conflict without the current pagination token
 - Treats 400 Bad Request and 204 No Content as an empty page rather than an error
 - Retries 5xx server errors up to four times with exponential backoff (10, 20, 40, then 80 seconds) before raising
+- Retries connection-level failures (connection reset or aborted, timeout, truncated chunked response) up to four times with the same exponential backoff before re-raising
 
 Uses Fivetran SDK logging levels (`info`, `debug`, `warning`, `error`) for detailed sync visibility.
 
