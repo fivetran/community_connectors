@@ -235,7 +235,8 @@ def _saved_time(saved: dict, table: str, key: str):
     Args:
         saved: the table's saved progress
         table: the table, for the error message
-        key: "next", where the next read starts, or "read_at", the bucket in progress when that was saved
+        key: "next", where the next read starts, "read_at", the bucket in progress when that was saved, or
+            "first_start", the bucket a first read that has not finished its first window started from
 
     Returns:
         The UTC datetime, or None when the key is not saved
@@ -267,9 +268,10 @@ def sync_consumption(
     Read one consumption table from its saved position to the current bucket, one window at a time.
 
     The first sync, and the first sync after org_id or project_ids changes, starts the lookback before the
-    current bucket. A later sync continues from the saved position and reads again the buckets that were recent
-    when it was saved. A read that stopped further back than those continues exactly where it stopped. No sync
-    starts earlier than the API still holds. The bucket in progress is read on every sync and is never recorded
+    current bucket. A first read stopped inside its first window is read again from the bucket it started
+    from. A later sync continues from the saved position and reads again the buckets that were recent when it
+    was saved. A read that stopped further back than those continues exactly where it stopped. No sync starts
+    earlier than the API still holds. The bucket in progress is read on every sync and is never recorded
     as done.
 
     Branch usage is requested for the projects the project list returned. When that list was incomplete, the
@@ -314,7 +316,13 @@ def sync_consumption(
     current_bucket = midnight + bucket * ((now - midnight) // bucket)
     end = current_bucket + bucket
     if saved_next is None:
-        start = current_bucket - bucket * spec["lookback"]
+        # A first read that stopped after a page checkpoint saved the bucket it started from, so a sync on a
+        # later day reads from that bucket and not from the lookback before its own day, which would skip the
+        # oldest buckets for the pages that were not read
+        start = _saved_time(saved, table, "first_start") or (
+            current_bucket - bucket * spec["lookback"]
+        )
+        start = max(start, current_bucket - bucket * spec["oldest"])
     else:
         # The configured lookback applies to the first read only. A later sync continues from its saved
         # position however long ago that was. The buckets that were recent when the position was saved are
@@ -342,9 +350,20 @@ def sync_consumption(
         }
         # Only the first window of a sync can continue an interrupted read
         resume_from = None
-        if start == first_start and not position_is_frozen:
-            resume_from = _resume_point(saved, window, len(batches))
-            continued = resume_from is not None
+        if start == first_start:
+            if not position_is_frozen:
+                resume_from = _resume_point(saved, window, len(batches))
+                continued = resume_from is not None
+            if resume_from is None:
+                # A read that does not continue the saved page position drops it before its first page. Any
+                # checkpoint taken during the read, by this table or another, would otherwise save the old
+                # position beside rows this read has already overwritten, and a later sync could continue
+                # from it and skip those rows.
+                entry = saved_map(state[CONSUMPTION_STATE], table)
+                if "page" in entry:
+                    state[CONSUMPTION_STATE][table] = {
+                        k: v for k, v in entry.items() if k != "page"
+                    }
 
         def page_done(batch: int, cursor: Optional[str], failed_sources: set, window=window):
             # A window that is going to be read again in full is not continued from a page
@@ -353,6 +372,9 @@ def sync_consumption(
             entry = saved_map(state[CONSUMPTION_STATE], table)
             entry = dict(entry) if entry.get("project_filter") == project_filter else {}
             entry["project_filter"] = project_filter
+            if "next" not in entry:
+                # The first read saves where it started with its first page position
+                entry["first_start"] = first_start.strftime(__STATE_TIME_FORMAT)
             entry["page"] = {**window, "batch": batch, "cursor": cursor}
             state[CONSUMPTION_STATE][table] = entry
             save_state(state, issues)
