@@ -3,5 +3,8 @@
   "database": "<YOUR_PLANETSCALE_DATABASE>",
   "username": "<YOUR_PLANETSCALE_USERNAME>",
   "password": "<YOUR_PLANETSCALE_PASSWORD>",
-  "tables": "<OPTIONAL_COMMA_SEPARATED_TABLE_NAMES>"
+  "shards": "<OPTIONAL_COMMA_SEPARATED_SHARD_NAMES>",
+  "use_replica": "<TRUE_OR_FALSE_DEFAULT_FALSE>",
+  "treat_tiny_int_as_boolean": "<TRUE_OR_FALSE_DEFAULT_FALSE>",
+  "starting_gtids": "<OPTIONAL_STARTING_GTIDS_JSON>"
 }
