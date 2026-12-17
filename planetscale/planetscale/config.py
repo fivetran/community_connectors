@@ -142,7 +142,7 @@ def _optional_bool(configuration: dict, key: str) -> bool:
 
 
 def _validate_required_fields(configuration: dict, include_password: bool):
-    """Validate that required configuration keys are present and not unedited placeholders."""
+    """Validate that required configuration keys are present, valid, and not placeholders."""
     required_fields = [
         ("username", "username not found in configuration"),
         ("database", "database not found in configuration"),
@@ -157,6 +157,20 @@ def _validate_required_fields(configuration: dict, include_password: bool):
             raise ValueError(error_message)
         if _is_placeholder(str(raw_val)):
             raise ValueError(f"configuration value for '{key}' is still a placeholder")
+
+    host_val = str(configuration["host"]).strip()
+    if "://" in host_val or "/" in host_val or ":" in host_val:
+        raise ValueError(
+            "configuration value for 'host' must be a bare host name such as "
+            "aws.connect.psdb.cloud without a scheme, port, or path"
+        )
+
+    legacy_tables = _optional_text(configuration, "tables")
+    if legacy_tables:
+        raise ValueError(
+            "configuration key 'tables' is not supported in this version; remove 'tables' from "
+            "configuration.json and use Fivetran schema/table selection instead"
+        )
 
 
 def source_from_configuration(configuration: dict) -> PlanetScaleSource:

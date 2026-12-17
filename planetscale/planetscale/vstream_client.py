@@ -85,6 +85,18 @@ class BinlogExpirationError(RuntimeError):
         return self.message
 
 
+class _PrematureStreamEOFError(RuntimeError):
+    """Raised when the VStream RPC closes cleanly before copy completion or target VGTID."""
+
+    def __init__(self, message: str):
+        """
+        Initialize a _PrematureStreamEOFError with diagnostic text.
+        Args:
+            message: Description of the premature stream close.
+        """
+        super().__init__(message)
+
+
 class _VStreamFieldList(list):
     """List of query.Field entries carrying FieldEvent.enum_set_string_values metadata."""
 
@@ -402,17 +414,17 @@ def _should_checkpoint_cursor(
     checkpoint_interval: float,
 ) -> bool:
     """
-    Decide whether to emit a mid-copy LastKnownPk checkpoint.
+    Decide whether to emit a periodic checkpoint during historical copy or committed CDC.
     Args:
-        tc: Current TableCursor.
+        tc: Safe resumable TableCursor (either LastKnownPk or committed CDC GTID).
         records_since_checkpoint: Records processed since the last checkpoint.
         last_checkpoint_mono: Monotonic timestamp of the previous checkpoint.
         checkpoint_rows: Row threshold before checkpointing.
         checkpoint_interval: Elapsed seconds threshold before checkpointing.
     Returns:
-        bool: True if a historical-copy checkpoint should be emitted.
+        bool: True if a periodic checkpoint should be emitted.
     """
-    if tc is None or not tc.HasField("last_known_pk") or records_since_checkpoint == 0:
+    if not table_cursor_has_progress(tc) or records_since_checkpoint == 0:
         return False
     if checkpoint_rows > 0 and records_since_checkpoint >= checkpoint_rows:
         return True
@@ -613,14 +625,16 @@ def _is_deadline_exceeded(err: Exception) -> bool:
     return isinstance(err, grpc.RpcError) and err.code() == grpc.StatusCode.DEADLINE_EXCEEDED
 
 
-def _is_transient_grpc_error(err: Exception) -> bool:
+def _is_retryable_stream_error(err: Exception) -> bool:
     """
-    Return True when err is a retryable transient gRPC RpcError (UNAVAILABLE/RESOURCE_EXHAUSTED).
+    Return True when err is a retryable transient gRPC error or premature VStream EOF.
     Args:
         err: Exception returned by _sync_once.
     Returns:
-        bool: True if gRPC error is transient and worth retrying with backoff.
+        bool: True if error is transient and worth retrying with backoff.
     """
+    if isinstance(err, _PrematureStreamEOFError):
+        return True
     return isinstance(err, grpc.RpcError) and err.code() in TRANSIENT_GRPC_CODES
 
 
@@ -1141,7 +1155,13 @@ class VStreamClient:
                     on_info(f"{preamble}Finished reading all rows for table [{table_name}]")
                 return current_serialized_cursor
 
-            if _is_transient_grpc_error(err):
+            # Persist committed progress made before a timeout or transient drop so retries
+            # resume cleanly even if the process is interrupted during backoff.
+            has_durable_progress = made_progress and table_cursor_has_progress(current_position)
+            if has_durable_progress and on_cursor is not None:
+                on_cursor(current_position)
+
+            if _is_retryable_stream_error(err):
                 consecutive_transient, backoff_duration = self._handle_transient_stream_error(
                     err,
                     made_progress,
@@ -1260,6 +1280,31 @@ class VStreamClient:
             else:
                 raise RuntimeError(f"Unknown recorded VStream chunk kind: {kind!r}")
 
+    def _maybe_checkpoint_pass(self, pass_state: dict, on_cursor):
+        """
+        Emit a periodic checkpoint using the latest safe committed/copy cursor when thresholds fire.
+        Args:
+            pass_state: Mutable per-pass state dictionary.
+            on_cursor: Optional checkpoint callback.
+        """
+        if on_cursor is None:
+            return
+        candidate = pass_state["committed_cursor"]
+        if not table_cursor_made_progress(pass_state["last_checkpointed_cursor"], candidate):
+            return
+        should_ckpt = _should_checkpoint_cursor(
+            candidate,
+            pass_state["records_since_checkpoint"],
+            pass_state["last_checkpoint_mono"],
+            self.cursor_checkpoint_rows,
+            self.cursor_checkpoint_interval,
+        )
+        if should_ckpt:
+            on_cursor(candidate)
+            pass_state["last_checkpointed_cursor"] = clone_table_cursor(candidate)
+            pass_state["records_since_checkpoint"] = 0
+            pass_state["last_checkpoint_mono"] = time.monotonic()
+
     def _apply_vstream_response(
         self,
         table_name: str,
@@ -1281,8 +1326,8 @@ class VStreamClient:
             response: Incoming vtgate_pb2.VStreamResponse.
             stop_position: Target stop VGTID for this pass.
             pass_state: Mutable dict holding latest_position, is_copy_in_progress,
-                watch_for_vgtid_change, is_target_complete, records_since_checkpoint,
-                and last_checkpoint_mono.
+                committed_cursor, last_checkpointed_cursor, watch_for_vgtid_change,
+                is_target_complete, records_since_checkpoint, and last_checkpoint_mono.
             fields_by_table: Mutable cache of table FIELD metadata.
             on_insert: Callback for insert rows.
             on_delete: Callback for delete rows.
@@ -1312,34 +1357,30 @@ class VStreamClient:
             pass_state["records_since_checkpoint"] += ev_records
             copy_completed = copy_completed or ev_copy_done
             watch = watch or (latest_position == stop_position)
-            if _is_transaction_end(event.type) and watch:
+            is_tx_end = _is_transaction_end(event.type)
+            if is_tx_end and watch:
                 target_done = True
+            if is_copy and tc.HasField("last_known_pk"):
+                pass_state["committed_cursor"] = clone_table_cursor(tc)
+            elif (not is_copy) and is_tx_end and tc.position:
+                pass_state["committed_cursor"] = clone_table_cursor(tc)
 
         pass_state["latest_position"] = latest_position
         pass_state["is_copy_in_progress"] = is_copy
         pass_state["watch_for_vgtid_change"] = watch
         pass_state["is_target_complete"] = target_done
 
-        should_ckpt = _should_checkpoint_cursor(
-            tc,
-            pass_state["records_since_checkpoint"],
-            pass_state["last_checkpoint_mono"],
-            self.cursor_checkpoint_rows,
-            self.cursor_checkpoint_interval,
-        )
-        if should_ckpt and on_cursor is not None:
-            on_cursor(tc)
-            pass_state["records_since_checkpoint"] = 0
-            pass_state["last_checkpoint_mono"] = time.monotonic()
-
         not_copying = (not is_copy) and (not tc.HasField("last_known_pk"))
         moved_past_stop = watch and tc.position != stop_position
         reached_stop = not_copying and (target_done or moved_past_stop)
         if copy_completed or reached_stop:
+            pass_state["committed_cursor"] = clone_table_cursor(tc)
             if on_cursor is not None:
                 on_cursor(tc)
+                pass_state["last_checkpointed_cursor"] = clone_table_cursor(tc)
             return tc, True
 
+        self._maybe_checkpoint_pass(pass_state, on_cursor)
         return tc, False
 
     def _sync_once(
@@ -1396,6 +1437,8 @@ class VStreamClient:
         pass_state = {
             "latest_position": tc.position,
             "is_copy_in_progress": (not tc.position) or tc.HasField("last_known_pk"),
+            "committed_cursor": clone_table_cursor(tc),
+            "last_checkpointed_cursor": clone_table_cursor(tc),
             "watch_for_vgtid_change": False,
             "is_target_complete": False,
             "records_since_checkpoint": 0,
@@ -1430,9 +1473,12 @@ class VStreamClient:
                 if done:
                     return tc, None
 
-            return tc, None
+            return pass_state["committed_cursor"], _PrematureStreamEOFError(
+                f"VStream for table '{table_name}' ended before copy completed or target "
+                "position was reached"
+            )
         except grpc.RpcError as exc:
-            return tc, exc
+            return pass_state["committed_cursor"], exc
         except Exception as exc:
             # Roll back cursor on serialization/event error (parity with connect_client.go)
             return sync_start_cursor, exc

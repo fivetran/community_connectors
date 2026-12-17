@@ -264,13 +264,12 @@ def _build_row_callbacks(keyspace_name: str, table_name: str, serializer: TableR
     Returns:
         tuple: (on_insert, on_delete, on_update) callback functions.
     """
-    compiled_cache = {"fields_id": None, "plan": None}
+    compiled_cache = {"fields": None, "plan": None}
 
     def _get_plan(fields):
-        """Return a cached compiled field plan for the given VStream field list."""
-        fid = id(fields)
-        if compiled_cache["fields_id"] != fid:
-            compiled_cache["fields_id"] = fid
+        """Return a cached compiled field plan for the exact VStream field list object."""
+        if compiled_cache["fields"] is not fields:
+            compiled_cache["fields"] = fields
             compiled_cache["plan"] = serializer.compile_fields(fields)
         return compiled_cache["plan"]
 
@@ -460,13 +459,13 @@ def _sync_table(
 
     shard_states = ks_streams[state_key].get("shards", {})
     active_shards = _select_active_shards(shard_states, source)
-    active_map = dict(active_shards)
     table_info = schema_metadata.tables[(keyspace_name, table_name)]
     serializer = TableRowSerializer(table_info)
     callbacks = _build_row_callbacks(keyspace_name, table_name, serializer)
 
-    # Emit truncate before any Read calls only when no active shard has durable progress.
-    if _all_shards_have_no_progress(active_map):
+    # Emit truncate before any Read calls only when no stored shard (active or excluded)
+    # has durable progress, so switching the shard filter never erases another shard's rows.
+    if _all_shards_have_no_progress(shard_states):
         op.truncate(schema=keyspace_name, table=table_name)
 
     for recopy_attempt in range(2):
@@ -492,10 +491,9 @@ def _sync_table(
                 raise RuntimeError(
                     f"failed to recover table {table_name} after binlog expiration: {exc}"
                 ) from exc
-            # Coordinate a table-wide truncate and reset all active shards so rows deleted
-            # during the expired binlog interval are removed from the destination.
-            active_names = [name for name, _ in active_shards]
-            _reset_table_shard_cursors(keyspace_name, shard_states, active_names)
+            # Coordinate a table-wide truncate and reset ALL stored shard cursors (including
+            # temporarily excluded shards) so re-enabling any shard later triggers a full copy.
+            _reset_table_shard_cursors(keyspace_name, shard_states, list(shard_states.keys()))
             op.truncate(schema=keyspace_name, table=table_name)
             active_shards = _select_active_shards(shard_states, source)
     return True

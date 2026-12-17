@@ -247,6 +247,38 @@ def _normalize_stream_state(
     )
 
 
+def _prune_undiscovered_streams(
+    sync_state: dict,
+    keyspace_tables: dict,
+    on_warning_log=None,
+):
+    """
+    Remove saved keyspaces and table streams that are no longer present in discovery.
+    Ensures a table that is dropped and later recreated with the same name starts fresh
+    with an initial truncate and historical copy.
+    Args:
+        sync_state: mutable Fivetran sync state dictionary.
+        keyspace_tables: mapping of discovered keyspace name -> list of table names.
+        on_warning_log: optional warning/info log callback.
+    """
+    keyspaces = sync_state["keyspaces"]
+    for stale_ks in [ks for ks in list(keyspaces.keys()) if ks not in keyspace_tables]:
+        if on_warning_log is not None:
+            on_warning_log(f'dropping saved state for undiscovered keyspace "{stale_ks}"')
+        del keyspaces[stale_ks]
+
+    for keyspace_name, tables in keyspace_tables.items():
+        ks_state = keyspaces.get(keyspace_name)
+        if not isinstance(ks_state, dict) or not isinstance(ks_state.get("streams"), dict):
+            continue
+        expected_keys = {f"{keyspace_name}:{table_name}" for table_name in tables}
+        streams = ks_state["streams"]
+        for stale_stream in [sk for sk in list(streams.keys()) if sk not in expected_keys]:
+            if on_warning_log is not None:
+                on_warning_log(f'dropping saved state for undiscovered stream "{stale_stream}"')
+            del streams[stale_stream]
+
+
 def initialize_sync_state(
     incoming_state: dict,
     source: PlanetScaleSource,
@@ -258,7 +290,9 @@ def initialize_sync_state(
     """
     Prepare and normalize Partner-SDK-compatible SyncState for the current sync.
     Parity with cmd/internal/server/types.go StateFromRequest:
-    - Preserves existing keyspace -> stream -> shard cursors.
+    - Preserves existing keyspace -> stream -> shard cursors for discovered tables.
+    - Prunes streams for tables or keyspaces absent from discovery so recreated tables
+      start with a clean truncate and copy.
     - Initializes missing streams via source.get_initial_state().
     - Drops legacy invalid shards containing '/' not in discovered shards and emits
       one combined warning alert for all pruned shards.
@@ -268,14 +302,20 @@ def initialize_sync_state(
         source: validated PlanetScaleSource configuration.
         shards: list of discovered Vitess shard names.
         keyspace_tables: mapping of keyspace name -> list of table names.
-        on_warning_log: optional callback for logging dropped stale shards.
+        on_warning_log: optional callback for logging dropped stale shards/streams.
         on_warning_alert: optional callback for emitting customer-facing warnings.
     Returns:
         dict: normalized wire-compatible sync state dictionary.
     """
     sync_state = copy.deepcopy(incoming_state) if isinstance(incoming_state, dict) else {}
     if "keyspaces" not in sync_state or not isinstance(sync_state["keyspaces"], dict):
-        sync_state["keyspaces"] = {}
+        if sync_state and on_warning_log is not None:
+            on_warning_log(
+                "Saved state is from an incompatible connector format; starting a fresh sync"
+            )
+        sync_state = {"keyspaces": {}}
+
+    _prune_undiscovered_streams(sync_state, keyspace_tables, on_warning_log=on_warning_log)
 
     pruned_shards = {}
     shard_set = set(shards)
