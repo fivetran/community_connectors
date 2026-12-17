@@ -145,6 +145,10 @@ def update(configuration: dict, state: dict):
 
     # Save the progress by checkpointing the state. This is important for ensuring that the sync process can resume
     # from the correct position in case of next sync or interruptions.
+    # You should checkpoint even if you are not using incremental sync, as it tells Fivetran it is safe to write to destination.
+    # For large datasets, checkpoint regularly (e.g., every N records) not only at the end.
+    # Learn more about how and where to checkpoint by reading our best practices documentation
+    # (https://fivetran.com/docs/connector-sdk/best-practices#optimizingperformancewhenhandlinglargedatasets).
     # The state stays empty, because each sync re-imports every row.
     op.checkpoint(state)
     log.info("Taskade sync complete")
@@ -162,6 +166,8 @@ def sync_folders(session: requests.Session, workspace_id: str, state: dict):
     folders = fetch_items(session, f"/workspaces/{workspace_id}/folders", is_skippable=True)
     for folder in folders:
         # The 'upsert' operation is used to insert or update data in the destination table.
+        # The first argument is the name of the destination table.
+        # The second argument is a dictionary containing the record to be upserted.
         op.upsert(
             table=__FOLDER_TABLE,
             data={"id": folder["id"], "workspace_id": workspace_id, "name": folder.get("name")},
@@ -181,6 +187,8 @@ def sync_projects(session: requests.Session, workspace_id: str, folder_id: str, 
     projects = fetch_items(session, f"/folders/{folder_id}/projects", is_skippable=True)
     for project in projects:
         # The 'upsert' operation is used to insert or update data in the destination table.
+        # The first argument is the name of the destination table.
+        # The second argument is a dictionary containing the record to be upserted.
         op.upsert(table=__PROJECT_TABLE, data=build_project_row(project, folder_id, workspace_id))
         sync_tasks(session, project["id"], state)
 
@@ -224,14 +232,28 @@ def sync_tasks(session: requests.Session, project_id: str, state: dict):
 
         for task in page.get("items") or []:
             # The 'upsert' operation is used to insert or update data in the destination table.
+            # The first argument is the name of the destination table.
+            # The second argument is a dictionary containing the record to be upserted.
             op.upsert(table=__TASK_TABLE, data=build_task_row(task, project_id))
 
-        # Save the progress by checkpointing the state after each page of tasks.
+        # Save the progress by checkpointing the state. This is important for ensuring that the sync process can resume
+        # from the correct position in case of next sync or interruptions.
+        # You should checkpoint even if you are not using incremental sync, as it tells Fivetran it is safe to write to destination.
+        # For large datasets, checkpoint regularly (e.g., every N records) not only at the end.
+        # Learn more about how and where to checkpoint by reading our best practices documentation
+        # (https://fivetran.com/docs/connector-sdk/best-practices#optimizingperformancewhenhandlinglargedatasets).
+        # This checkpoint runs after each page of tasks.
         op.checkpoint(state)
 
-        next_cursor = page.get("nextCursor")
-        if page.get("hasMore") is not True or not next_cursor:
+        if page.get("hasMore") is not True:
             return
+        next_cursor = page.get("nextCursor")
+        if not next_cursor:
+            # A missing cursor while more tasks exist would end the sync early, and the deferred
+            # truncate would then soft-delete the tasks on the pages that were not read.
+            raise RuntimeError(
+                f"Taskade answered hasMore without a nextCursor for project {project_id}"
+            )
         params = {"limit": __TASK_PAGE_SIZE, "after": next_cursor}
 
 
