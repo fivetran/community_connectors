@@ -1,7 +1,20 @@
+# This pyproject.toml defines connector metadata and optional dependencies.
+# The Connector SDK prioritizes pyproject.toml over requirements.txt when both are present.
+#
+# Note: The following packages are pre-installed in the base environment and should not be added:
+# - fivetran_connector_sdk:latest
+# - requests:2.33.0
+# - grpcio:1.78.0
+# - grpcio-tools:1.78.0
+
 [project]
 name = "planetscale"
 version = "0.1.0"
-description = "This connector replicates tables from a PlanetScale database to Fivetran destinations, including deletes, using the VStream change stream."
+description = "PlanetScale (Vitess VStream) source connector for Fivetran Connector SDK."
 dependencies = [
-    "pymysql==1.2.3",
+    # Pure-Python MySQL driver with TLS support for Vitess metadata and shard discovery
+    "PyMySQL==1.1.2",
 ]
+
+[tool.package-metadata]
+python_version = "3.14"

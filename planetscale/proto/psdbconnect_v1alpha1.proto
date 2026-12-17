@@ -1,0 +1,13 @@
+syntax = "proto3";
+
+package psdbconnect.v1alpha1;
+
+import "query.proto";
+
+// Wire-compatible subset of github.com/planetscale/airbyte-source/proto/psdbconnect/v1alpha1.
+message TableCursor {
+  string shard = 1;
+  string keyspace = 2;
+  string position = 3;
+  query.QueryResult last_known_pk = 4;
+}
