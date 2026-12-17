@@ -66,6 +66,23 @@ class BinlogExpirationSet:
         return message
 
 
+def keyless_tables_warning_message(skipped_tables: list) -> str:
+    """
+    Build the customer-facing warning when tables without a primary key are skipped.
+    Args:
+        skipped_tables: sorted list of skipped table identifiers.
+    Returns:
+        str: formatted warning text or empty string.
+    """
+    if not skipped_tables:
+        return ""
+    summary = join_limited(skipped_tables)
+    return (
+        f"Skipped {len(skipped_tables)} table(s) without a primary key "
+        f"(CDC updates and deletes require a primary key): {summary}"
+    )
+
+
 def stale_shards_warning_message(pruned_by_keyspace: dict) -> str:
     """
     Build the customer-facing warning sent when legacy stale shard entries are dropped.

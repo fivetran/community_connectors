@@ -280,15 +280,15 @@ class MySQLClient:
     )
     def get_keyspace_table_names(self, keyspace_name: str) -> list:
         """
-        Return all table names in a keyspace.
+        Return all base table names in a keyspace, excluding SQL views.
         Args:
             keyspace_name: Vitess keyspace name.
         Returns:
-            list: Table names in the keyspace.
+            list: Base table names in the keyspace.
         """
         quoted = _quote_mysql_identifier(keyspace_name)
-        rows = self._query_rows(f"show tables from {quoted};")
-        return [str(row[0]) for row in rows]
+        rows = self._query_rows(f"show full tables from {quoted};")
+        return [str(row[0]) for row in rows if len(row) < 2 or str(row[1]).upper() == "BASE TABLE"]
 
     @action(
         "mysql_get_table_columns",

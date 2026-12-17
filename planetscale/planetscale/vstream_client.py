@@ -40,7 +40,6 @@ from planetscale.replay_support import action, is_record_or_replay, is_replaying
 # For cloning, comparing, and serializing wire-compatible TableCursor protobufs
 from planetscale.state import (
     clone_table_cursor,
-    set_binlog_expiration_error,
     table_cursor_has_progress,
     table_cursor_made_progress,
     table_cursor_to_serialized_cursor,
@@ -61,6 +60,43 @@ TRANSIENT_GRPC_CODES = {
     grpc.StatusCode.UNAVAILABLE,
     grpc.StatusCode.RESOURCE_EXHAUSTED,
 }
+
+
+class BinlogExpirationError(RuntimeError):
+    """Raised when PlanetScale purged required binary logs for a shard's saved position."""
+
+    def __init__(self, keyspace: str, table: str, shard: str, message: str):
+        """
+        Initialize a BinlogExpirationError with coordinates of the expired stream.
+        Args:
+            keyspace: Vitess keyspace name.
+            table: MySQL table name.
+            shard: Vitess shard identifier.
+            message: Original error text from PlanetScale.
+        """
+        super().__init__(keyspace, table, shard, message)
+        self.keyspace = keyspace
+        self.table = table
+        self.shard = shard
+        self.message = message
+
+    def __str__(self):
+        """Return a readable binlog expiration diagnostic string."""
+        return self.message
+
+
+class _VStreamFieldList(list):
+    """List of query.Field entries carrying FieldEvent.enum_set_string_values metadata."""
+
+    def __init__(self, fields, enum_set_string_values: bool = False):
+        """
+        Initialize the field list with its FieldEvent enum_set_string_values flag.
+        Args:
+            fields: Iterable of query_pb2.Field messages.
+            enum_set_string_values: True when ENUM/SET cells arrive as literal strings.
+        """
+        super().__init__(fields)
+        self.enum_set_string_values = bool(enum_set_string_values)
 
 
 class _ReplayedRpcError(grpc.RpcError):
@@ -263,63 +299,80 @@ def _table_cursor_from_vgtid(
     cursor: psdbconnect_v1alpha1_pb2.TableCursor,
     vgtid: binlogdata_pb2.VGtid,
     table_name: str,
-) -> psdbconnect_v1alpha1_pb2.TableCursor:
+    is_copy_in_progress: bool = False,
+) -> tuple:
     """
     Advance a TableCursor from a VStream VGTID event for the matching keyspace and shard.
+    During an initial copy, a snapshot VGTID without a resumable LastKnownPk is tracked in
+    latest_position without overwriting cursor.position so an early timeout restarts the copy
+    cleanly instead of skipping rows.
     Args:
         cursor: Current TableCursor.
         vgtid: Incoming VGtid protobuf from a VEvent.
         table_name: Table name for matching TableLastPK entries.
+        is_copy_in_progress: True while the table's initial copy has not yet completed.
     Returns:
-        psdbconnect_v1alpha1_pb2.TableCursor: Updated cursor copy.
+        tuple: (updated_cursor, announced_gtid_or_empty_str).
     """
     if vgtid is None:
-        return cursor
+        return cursor, ""
     for shard_gtid in vgtid.shard_gtids:
         if shard_gtid.keyspace != cursor.keyspace or shard_gtid.shard != cursor.shard:
             continue
-        next_cursor = clone_table_cursor(cursor)
-        if shard_gtid.gtid:
-            next_cursor.position = shard_gtid.gtid
+        announced_gtid = shard_gtid.gtid or ""
         last_pk = _last_known_pk_for_table(shard_gtid.table_p_ks, table_name)
+        if is_copy_in_progress and last_pk is None:
+            return cursor, announced_gtid
+        next_cursor = clone_table_cursor(cursor)
+        if announced_gtid:
+            next_cursor.position = announced_gtid
         if last_pk is not None:
             _validate_last_known_pk_fields(last_pk, table_name)
             next_cursor.last_known_pk.CopyFrom(last_pk)
         else:
             next_cursor.ClearField("last_known_pk")
-        return next_cursor
-    return cursor
+        return next_cursor, announced_gtid
+    return cursor, ""
 
 
 def _table_cursor_from_last_pk(
     cursor: psdbconnect_v1alpha1_pb2.TableCursor,
     event: binlogdata_pb2.LastPKEvent,
     table_name: str,
-) -> psdbconnect_v1alpha1_pb2.TableCursor:
+    latest_position: str = "",
+    is_copy_in_progress: bool = True,
+) -> tuple:
     """
     Advance or clear LastKnownPk on a TableCursor from a VStream LASTPK event.
     Args:
         cursor: Current TableCursor.
         event: Incoming LastPKEvent protobuf.
         table_name: Table name to match.
+        latest_position: Newest VGTID position announced on the stream.
+        is_copy_in_progress: Current copy-in-progress flag.
     Returns:
-        psdbconnect_v1alpha1_pb2.TableCursor: Updated cursor copy.
+        tuple: (updated_cursor, next_is_copy_in_progress).
     """
     if event is None or not event.HasField("table_last_p_k"):
-        return cursor
+        return cursor, is_copy_in_progress
     if normalize_vstream_table_name(event.table_last_p_k.table_name) != table_name:
-        return cursor
+        return cursor, is_copy_in_progress
     next_cursor = clone_table_cursor(cursor)
     if event.completed:
+        if latest_position and not next_cursor.position:
+            next_cursor.position = latest_position
         next_cursor.ClearField("last_known_pk")
-        return next_cursor
+        return next_cursor, False
     if event.table_last_p_k.HasField("lastpk"):
         last_pk = event.table_last_p_k.lastpk
+        if len(last_pk.rows) == 0:
+            return cursor, is_copy_in_progress
         _validate_last_known_pk_fields(last_pk, table_name)
+        if latest_position and not next_cursor.position:
+            next_cursor.position = latest_position
         next_cursor.last_known_pk.CopyFrom(last_pk)
-    else:
-        next_cursor.ClearField("last_known_pk")
-    return next_cursor
+        return next_cursor, True
+    return cursor, is_copy_in_progress
 
 
 def vgtid_position_for_shard(events, keyspace: str, shard: str) -> str:
@@ -483,6 +536,8 @@ def _handle_row_event(
 def _handle_vstream_event(
     table_name: str,
     tc: psdbconnect_v1alpha1_pb2.TableCursor,
+    latest_position: str,
+    is_copy_in_progress: bool,
     event: binlogdata_pb2.VEvent,
     fields_by_table: dict,
     on_insert,
@@ -490,42 +545,61 @@ def _handle_vstream_event(
     on_update,
 ):
     """
-    Apply a single VEvent and return (updated_cursor, records_processed, copy_completed).
+    Apply a single VEvent and return updated cursor and copy-tracking state.
     Args:
         table_name: Target unqualified table name.
         tc: Current TableCursor.
+        latest_position: Newest VGTID position announced on the stream.
+        is_copy_in_progress: True while the table's initial copy has not yet completed.
         event: Incoming binlogdata_pb2.VEvent.
         fields_by_table: Mutable cache of table FIELD metadata.
         on_insert: Callback for inserts.
         on_delete: Callback for deletes.
         on_update: Callback for updates.
     Returns:
-        tuple: (next_cursor, record_count, copy_completed).
+        tuple: (next_cursor, next_latest_pos, next_is_copy, record_count, copy_completed).
     """
     ev_type = event.type
     if ev_type == binlogdata_pb2.FIELD and event.HasField("field_event"):
         raw_name = event.field_event.table_name
-        fields = list(event.field_event.fields)
+        fields = _VStreamFieldList(
+            event.field_event.fields,
+            enum_set_string_values=event.field_event.enum_set_string_values,
+        )
         fields_by_table[raw_name] = fields
         fields_by_table[normalize_vstream_table_name(raw_name)] = fields
-        return tc, 0, False
+        return tc, latest_position, is_copy_in_progress, 0, False
 
     if ev_type == binlogdata_pb2.ROW and event.HasField("row_event"):
         count = _handle_row_event(
             table_name, event.row_event, fields_by_table, on_insert, on_delete, on_update
         )
-        return tc, count, False
+        return tc, latest_position, is_copy_in_progress, count, False
 
     if ev_type == binlogdata_pb2.VGTID:
-        return _table_cursor_from_vgtid(tc, event.vgtid, table_name), 0, False
+        next_tc, announced = _table_cursor_from_vgtid(
+            tc, event.vgtid, table_name, is_copy_in_progress=is_copy_in_progress
+        )
+        return next_tc, announced or latest_position, is_copy_in_progress, 0, False
 
     if ev_type == binlogdata_pb2.LASTPK:
-        return _table_cursor_from_last_pk(tc, event.last_p_k_event, table_name), 0, False
+        next_tc, next_copy = _table_cursor_from_last_pk(
+            tc,
+            event.last_p_k_event,
+            table_name,
+            latest_position=latest_position,
+            is_copy_in_progress=is_copy_in_progress,
+        )
+        return next_tc, latest_position, next_copy, 0, False
 
     if ev_type == binlogdata_pb2.COPY_COMPLETED:
-        return tc, 0, True
+        next_tc = clone_table_cursor(tc)
+        if latest_position:
+            next_tc.position = latest_position
+        next_tc.ClearField("last_known_pk")
+        return next_tc, latest_position, False, 0, True
 
-    return tc, 0, False
+    return tc, latest_position, is_copy_in_progress, 0, False
 
 
 def _is_deadline_exceeded(err: Exception) -> bool:
@@ -537,6 +611,17 @@ def _is_deadline_exceeded(err: Exception) -> bool:
         bool: True if gRPC deadline exceeded.
     """
     return isinstance(err, grpc.RpcError) and err.code() == grpc.StatusCode.DEADLINE_EXCEEDED
+
+
+def _is_transient_grpc_error(err: Exception) -> bool:
+    """
+    Return True when err is a retryable transient gRPC RpcError (UNAVAILABLE/RESOURCE_EXHAUSTED).
+    Args:
+        err: Exception returned by _sync_once.
+    Returns:
+        bool: True if gRPC error is transient and worth retrying with backoff.
+    """
+    return isinstance(err, grpc.RpcError) and err.code() in TRANSIENT_GRPC_CODES
 
 
 def _match_vstream_chunk(
@@ -814,18 +899,21 @@ class VStreamClient:
         preamble: str,
         on_warning,
         on_binlog_expiration,
-    ) -> dict:
+    ):
         """
-        Handle non-timeout VStream errors: reset cursor on binlog expiration or raise.
+        Classify non-timeout VStream errors: raise BinlogExpirationError or permanent error.
         Args:
             err: Error raised by _sync_once.
             table_name: Target table name.
-            current_position: Mutable TableCursor for this shard.
+            current_position: TableCursor for this shard.
             preamble: Log message prefix.
             on_warning: Optional warning log callback.
             on_binlog_expiration: Optional callback recording expired (keyspace, table, shard).
-        Returns:
-            dict: Reset SerializedCursor dict when retrying after binlog expiration.
+        Raises:
+            BinlogExpirationError: when binary logs expired and a table-wide truncate+recopy
+                is required.
+            RuntimeError: on unrecoverable VStream schema incompatibility.
+            Exception: re-raises any other permanent error immediately.
         """
         if on_warning:
             on_warning(f"{preamble}Got error [{err}] after non-timeout error")
@@ -833,20 +921,13 @@ class VStreamClient:
         if is_binlogs_expiration_error(err):
             if on_warning:
                 on_warning(
-                    f"{preamble}Binlogs have expired. Resetting cursor position "
-                    "to trigger historical sync"
+                    f"{preamble}Binlogs have expired; requesting table-wide truncate and recopy"
                 )
             if on_binlog_expiration:
                 on_binlog_expiration(current_position.keyspace, table_name, current_position.shard)
-            current_position.position = ""
-            current_position.ClearField("last_known_pk")
-            reset_cursor = table_cursor_to_serialized_cursor(current_position)
-            set_binlog_expiration_error(
-                reset_cursor,
-                "Binlogs have expired. Cursor reset to trigger historical sync. "
-                f"Original error: {err}",
-            )
-            return reset_cursor
+            raise BinlogExpirationError(
+                current_position.keyspace, table_name, current_position.shard, str(err)
+            ) from err
 
         if is_vstream_schema_incompatibility_error(err):
             raise RuntimeError(
@@ -856,6 +937,51 @@ class VStreamClient:
             ) from err
 
         raise err
+
+    def _handle_transient_stream_error(
+        self,
+        err: Exception,
+        made_progress: bool,
+        consecutive_transient: int,
+        backoff_duration: float,
+        preamble: str,
+        on_warning,
+    ) -> tuple:
+        """
+        Retry transient gRPC streaming errors (UNAVAILABLE/RESOURCE_EXHAUSTED) with backoff.
+        Args:
+            err: Transient grpc.RpcError from _sync_once.
+            made_progress: Whether the saved cursor advanced before the drop.
+            consecutive_transient: Consecutive no-progress transient errors so far.
+            backoff_duration: Current backoff sleep duration in seconds.
+            preamble: Log prefix.
+            on_warning: Optional warning logger.
+        Returns:
+            tuple: (next_consecutive_transient, next_backoff_duration).
+        Raises:
+            Exception: re-raises err once consecutive no-progress attempts are exhausted.
+        """
+        if made_progress:
+            next_count = 0
+            sleep_for = self.initial_backoff
+        else:
+            next_count = consecutive_transient + 1
+            sleep_for = backoff_duration
+            if next_count >= self.max_consecutive_sync_timeouts:
+                if on_warning:
+                    on_warning(
+                        f"{preamble}Transient VStream error persisted for {next_count} "
+                        f"consecutive attempts without progress: {err}"
+                    )
+                raise err
+
+        if on_warning:
+            on_warning(
+                f"{preamble}Transient VStream error [{err}]; retrying in {sleep_for}s "
+                f"(attempt {next_count}/{self.max_consecutive_sync_timeouts})"
+            )
+        self._sleep(sleep_for)
+        return next_count, min(sleep_for * 2.0, self.max_backoff)
 
     def _handle_timeout(
         self,
@@ -965,6 +1091,7 @@ class VStreamClient:
             f"tabletType:{tablet_label}] "
         )
         consecutive_timeouts = 0
+        consecutive_transient = 0
         backoff_duration = self.initial_backoff
         attempt = 0
 
@@ -1014,11 +1141,21 @@ class VStreamClient:
                     on_info(f"{preamble}Finished reading all rows for table [{table_name}]")
                 return current_serialized_cursor
 
-            if not _is_deadline_exceeded(err):
-                current_serialized_cursor = self._handle_non_timeout_error(
-                    err, table_name, current_position, preamble, on_warning, on_binlog_expiration
+            if _is_transient_grpc_error(err):
+                consecutive_transient, backoff_duration = self._handle_transient_stream_error(
+                    err,
+                    made_progress,
+                    consecutive_transient,
+                    backoff_duration,
+                    preamble,
+                    on_warning,
                 )
                 continue
+
+            if not _is_deadline_exceeded(err):
+                self._handle_non_timeout_error(
+                    err, table_name, current_position, preamble, on_warning, on_binlog_expiration
+                )
 
             should_stop, consecutive_timeouts, read_duration, backoff_duration = (
                 self._handle_timeout(
@@ -1129,10 +1266,7 @@ class VStreamClient:
         tc: psdbconnect_v1alpha1_pb2.TableCursor,
         response: vtgate_pb2.VStreamResponse,
         stop_position: str,
-        watch_for_vgtid_change: bool,
-        is_target_complete: bool,
-        records_since_checkpoint: int,
-        last_checkpoint_mono: float,
+        pass_state: dict,
         fields_by_table: dict,
         on_insert,
         on_delete,
@@ -1141,55 +1275,72 @@ class VStreamClient:
     ) -> tuple:
         """
         Apply all events in one VStreamResponse, checkpoint if due, and detect pass completion.
+        Args:
+            table_name: Target table name.
+            tc: Current TableCursor.
+            response: Incoming vtgate_pb2.VStreamResponse.
+            stop_position: Target stop VGTID for this pass.
+            pass_state: Mutable dict holding latest_position, is_copy_in_progress,
+                watch_for_vgtid_change, is_target_complete, records_since_checkpoint,
+                and last_checkpoint_mono.
+            fields_by_table: Mutable cache of table FIELD metadata.
+            on_insert: Callback for insert rows.
+            on_delete: Callback for delete rows.
+            on_update: Callback for update rows.
+            on_cursor: Callback for checkpointing cursor progress.
         Returns:
-            tuple: (tc, watch_vgtid, is_target_complete, records_since_ckpt, last_ckpt_mono, done)
+            tuple: (updated_cursor, done).
         """
         copy_completed = False
+        latest_position = pass_state["latest_position"]
+        is_copy = pass_state["is_copy_in_progress"]
+        watch = pass_state["watch_for_vgtid_change"]
+        target_done = pass_state["is_target_complete"]
+
         for event in response.events:
-            tc, ev_records, ev_copy_done = _handle_vstream_event(
-                table_name, tc, event, fields_by_table, on_insert, on_delete, on_update
+            tc, latest_position, is_copy, ev_records, ev_copy_done = _handle_vstream_event(
+                table_name,
+                tc,
+                latest_position,
+                is_copy,
+                event,
+                fields_by_table,
+                on_insert,
+                on_delete,
+                on_update,
             )
-            records_since_checkpoint += ev_records
+            pass_state["records_since_checkpoint"] += ev_records
             copy_completed = copy_completed or ev_copy_done
-            watch_for_vgtid_change = watch_for_vgtid_change or (tc.position == stop_position)
-            if _is_transaction_end(event.type) and watch_for_vgtid_change:
-                is_target_complete = True
+            watch = watch or (latest_position == stop_position)
+            if _is_transaction_end(event.type) and watch:
+                target_done = True
+
+        pass_state["latest_position"] = latest_position
+        pass_state["is_copy_in_progress"] = is_copy
+        pass_state["watch_for_vgtid_change"] = watch
+        pass_state["is_target_complete"] = target_done
 
         should_ckpt = _should_checkpoint_cursor(
             tc,
-            records_since_checkpoint,
-            last_checkpoint_mono,
+            pass_state["records_since_checkpoint"],
+            pass_state["last_checkpoint_mono"],
             self.cursor_checkpoint_rows,
             self.cursor_checkpoint_interval,
         )
         if should_ckpt and on_cursor is not None:
             on_cursor(tc)
-            records_since_checkpoint = 0
-            last_checkpoint_mono = time.monotonic()
+            pass_state["records_since_checkpoint"] = 0
+            pass_state["last_checkpoint_mono"] = time.monotonic()
 
-        not_copying = not tc.HasField("last_known_pk")
-        moved_past_stop = watch_for_vgtid_change and tc.position != stop_position
-        reached_stop = not_copying and (is_target_complete or moved_past_stop)
+        not_copying = (not is_copy) and (not tc.HasField("last_known_pk"))
+        moved_past_stop = watch and tc.position != stop_position
+        reached_stop = not_copying and (target_done or moved_past_stop)
         if copy_completed or reached_stop:
             if on_cursor is not None:
                 on_cursor(tc)
-            return (
-                tc,
-                watch_for_vgtid_change,
-                is_target_complete,
-                records_since_checkpoint,
-                last_checkpoint_mono,
-                True,
-            )
+            return tc, True
 
-        return (
-            tc,
-            watch_for_vgtid_change,
-            is_target_complete,
-            records_since_checkpoint,
-            last_checkpoint_mono,
-            False,
-        )
+        return tc, False
 
     def _sync_once(
         self,
@@ -1242,10 +1393,14 @@ class VStreamClient:
             except Exception as exc:
                 return tc, exc
 
-        watch_for_vgtid_change = False
-        is_target_complete = False
-        records_since_checkpoint = 0
-        last_checkpoint_mono = time.monotonic()
+        pass_state = {
+            "latest_position": tc.position,
+            "is_copy_in_progress": (not tc.position) or tc.HasField("last_known_pk"),
+            "watch_for_vgtid_change": False,
+            "is_target_complete": False,
+            "records_since_checkpoint": 0,
+            "last_checkpoint_mono": time.monotonic(),
+        }
         fields_by_table = {}
 
         try:
@@ -1260,22 +1415,12 @@ class VStreamClient:
                 attempt=attempt,
             )
             for response in responses:
-                (
-                    tc,
-                    watch_for_vgtid_change,
-                    is_target_complete,
-                    records_since_checkpoint,
-                    last_checkpoint_mono,
-                    done,
-                ) = self._apply_vstream_response(
+                tc, done = self._apply_vstream_response(
                     table_name=table_name,
                     tc=tc,
                     response=response,
                     stop_position=stop_position,
-                    watch_for_vgtid_change=watch_for_vgtid_change,
-                    is_target_complete=is_target_complete,
-                    records_since_checkpoint=records_since_checkpoint,
-                    last_checkpoint_mono=last_checkpoint_mono,
+                    pass_state=pass_state,
                     fields_by_table=fields_by_table,
                     on_insert=on_insert,
                     on_delete=on_delete,

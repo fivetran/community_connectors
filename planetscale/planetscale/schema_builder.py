@@ -106,6 +106,7 @@ class SchemaMetadata:
     sdk_schema: list
     keyspace_tables: dict
     tables: dict
+    skipped_keyless_tables: list = field(default_factory=list)
 
 
 def is_excluded_table(table_name: str) -> bool:
@@ -410,28 +411,37 @@ class FiveTranSchemaBuilder:
     def build(self) -> SchemaMetadata:
         """
         Finalize and return SchemaMetadata containing both CSDK schema and serializer info.
+        Tables without a primary key are excluded because CDC deletes and updates require a
+        stable primary key identity.
         Returns:
             SchemaMetadata: finalized schema representation.
         """
         sdk_schema = []
         keyspace_tables = {}
         tables = {}
+        skipped_keyless = []
 
         for keyspace_name, ks_tables in self._keyspaces.items():
-            keyspace_tables[keyspace_name] = list(ks_tables.keys())
+            included_tables = []
             for table_name, table_info in ks_tables.items():
+                if not table_info.primary_keys:
+                    skipped_keyless.append(f"{keyspace_name}.{table_name}")
+                    continue
+                included_tables.append(table_name)
                 tables[(keyspace_name, table_name)] = table_info
-                entry = {
-                    "schema": keyspace_name,
-                    "table": table_name,
-                    "columns": dict(table_info.fivetran_types),
-                }
-                if table_info.primary_keys:
-                    entry["primary_key"] = list(table_info.primary_keys)
-                sdk_schema.append(entry)
+                sdk_schema.append(
+                    {
+                        "schema": keyspace_name,
+                        "table": table_name,
+                        "primary_key": list(table_info.primary_keys),
+                        "columns": dict(table_info.fivetran_types),
+                    }
+                )
+            keyspace_tables[keyspace_name] = included_tables
 
         return SchemaMetadata(
             sdk_schema=sdk_schema,
             keyspace_tables=keyspace_tables,
             tables=tables,
+            skipped_keyless_tables=sorted(skipped_keyless),
         )

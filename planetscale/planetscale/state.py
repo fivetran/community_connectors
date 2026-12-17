@@ -180,9 +180,12 @@ def _ensure_target_shards(
         shard_set: set of discovered Vitess shard names.
     """
     target_shards = shards
-    if source.shards:
-        configured = [s.strip() for s in source.shards.split(",") if s.strip()]
-        target_shards = [s for s in configured if s in shard_set]
+    configured = source.configured_shard_list()
+    if configured:
+        for shard_name in configured:
+            if shard_name not in shard_set:
+                raise ValueError(f"shard {shard_name} does not exist on the source database")
+        target_shards = configured
 
     for shard in target_shards:
         if shard not in stream_shards:

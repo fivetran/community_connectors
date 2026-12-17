@@ -27,7 +27,11 @@ from fivetran_connector_sdk import Logging as log
 from fivetran_connector_sdk import Operations as op
 
 # For formatting customer-facing warning and resync error alerts
-from planetscale.alerts import BinlogExpirationSet, resync_task_message
+from planetscale.alerts import (
+    BinlogExpirationSet,
+    keyless_tables_warning_message,
+    resync_task_message,
+)
 
 # For parsing and validating PlanetScale source configuration
 from planetscale.config import PlanetScaleSource, source_from_configuration
@@ -49,8 +53,15 @@ from planetscale.state import (
     table_cursor_to_serialized_cursor,
 )
 
+# For constructing reset TableCursor protobufs during table-wide binlog-expiration recopy
+from planetscale.proto import psdbconnect_v1alpha1_pb2
+
 # For streaming incremental and historical rows via Vitess VStream gRPC
-from planetscale.vstream_client import VStreamClient, check_edge_reachable
+from planetscale.vstream_client import (
+    BinlogExpirationError,
+    VStreamClient,
+    check_edge_reachable,
+)
 
 
 def validate_configuration(configuration: dict):
@@ -352,6 +363,8 @@ def _sync_shard(
             on_warning_alert=op.warning,
             on_binlog_expiration=binlog_expirations.add,
         )
+    except BinlogExpirationError:
+        raise
     except Exception as exc:
         task_msg = resync_task_message(exc, keyspace_name, table_name, shard_name)
         if task_msg:
@@ -384,19 +397,55 @@ def _sync_shard(
     return True
 
 
+def _select_active_shards(shard_states: dict, source: PlanetScaleSource) -> list:
+    """
+    Return the ordered list of (shard_name, serialized_cursor) pairs selected by source.shards.
+    Unselected shard cursors remain untouched in sync_state for future resume.
+    Args:
+        shard_states: mapping of shard name -> serialized cursor dict.
+        source: validated PlanetScaleSource configuration.
+    Returns:
+        list: (shard_name, serialized_cursor) tuples to stream in this sync.
+    """
+    configured = source.configured_shard_list()
+    if not configured:
+        return list(shard_states.items())
+    return [(shard, shard_states[shard]) for shard in configured if shard in shard_states]
+
+
+def _reset_table_shard_cursors(keyspace_name: str, shard_states: dict, active_shard_names: list):
+    """
+    Reset active shard cursors for a table to empty TableCursors before a full recopy.
+    Args:
+        keyspace_name: Vitess keyspace name.
+        shard_states: mutable dict of shard cursors for the table stream.
+        active_shard_names: list of shard names being resynced.
+    """
+    for shard_name in active_shard_names:
+        empty_cursor = psdbconnect_v1alpha1_pb2.TableCursor(
+            shard=shard_name,
+            keyspace=keyspace_name,
+            position="",
+        )
+        shard_states[shard_name] = table_cursor_to_serialized_cursor(empty_cursor)
+
+
 def _sync_table(
     keyspace_name: str,
     table_name: str,
+    source: PlanetScaleSource,
     schema_metadata: SchemaMetadata,
     sync_state: dict,
     vstream_client: VStreamClient,
     binlog_expirations: BinlogExpirationSet,
 ) -> bool:
     """
-    Sync all shards for a single PlanetScale table, truncating first on initial sync.
+    Sync selected shards for a single PlanetScale table, truncating first on initial sync
+    or coordinating a table-wide truncate + recopy of all active shards on binlog expiration.
     Args:
         keyspace_name: Vitess keyspace name.
         table_name: MySQL table name.
+        source: validated PlanetScaleSource configuration.
         schema_metadata: discovered SchemaMetadata containing table schemas.
         sync_state: mutable Fivetran sync state dictionary.
         vstream_client: active VStreamClient instance.
@@ -410,29 +459,45 @@ def _sync_table(
         raise RuntimeError(f"Unable to read state for stream {state_key}")
 
     shard_states = ks_streams[state_key].get("shards", {})
+    active_shards = _select_active_shards(shard_states, source)
+    active_map = dict(active_shards)
     table_info = schema_metadata.tables[(keyspace_name, table_name)]
     serializer = TableRowSerializer(table_info)
     callbacks = _build_row_callbacks(keyspace_name, table_name, serializer)
 
-    # Emit truncate before any Read calls only when no shard has durable progress.
-    if _all_shards_have_no_progress(shard_states):
+    # Emit truncate before any Read calls only when no active shard has durable progress.
+    if _all_shards_have_no_progress(active_map):
         op.truncate(schema=keyspace_name, table=table_name)
 
-    for shard_name, serialized_cursor in list(shard_states.items()):
-        should_continue = _sync_shard(
-            keyspace_name=keyspace_name,
-            table_name=table_name,
-            state_key=state_key,
-            shard_name=shard_name,
-            serialized_cursor=serialized_cursor,
-            table_info=table_info,
-            callbacks=callbacks,
-            sync_state=sync_state,
-            vstream_client=vstream_client,
-            binlog_expirations=binlog_expirations,
-        )
-        if not should_continue:
-            return False
+    for recopy_attempt in range(2):
+        try:
+            for shard_name, serialized_cursor in active_shards:
+                should_continue = _sync_shard(
+                    keyspace_name=keyspace_name,
+                    table_name=table_name,
+                    state_key=state_key,
+                    shard_name=shard_name,
+                    serialized_cursor=serialized_cursor,
+                    table_info=table_info,
+                    callbacks=callbacks,
+                    sync_state=sync_state,
+                    vstream_client=vstream_client,
+                    binlog_expirations=binlog_expirations,
+                )
+                if not should_continue:
+                    return False
+            return True
+        except BinlogExpirationError as exc:
+            if recopy_attempt > 0:
+                raise RuntimeError(
+                    f"failed to recover table {table_name} after binlog expiration: {exc}"
+                ) from exc
+            # Coordinate a table-wide truncate and reset all active shards so rows deleted
+            # during the expired binlog interval are removed from the destination.
+            active_names = [name for name, _ in active_shards]
+            _reset_table_shard_cursors(keyspace_name, shard_states, active_names)
+            op.truncate(schema=keyspace_name, table=table_name)
+            active_shards = _select_active_shards(shard_states, source)
     return True
 
 
@@ -453,6 +518,14 @@ def sync_database(
         state: incoming Fivetran sync state dictionary.
         vstream_client: initialized VStreamClient for streaming VStream events.
     """
+    if not shards:
+        raise RuntimeError(f"No shards found for database '{source.database}'")
+
+    keyless_warning = keyless_tables_warning_message(schema_metadata.skipped_keyless_tables)
+    if keyless_warning:
+        log.warning(keyless_warning)
+        op.warning(keyless_warning)
+
     binlog_expirations = BinlogExpirationSet()
 
     try:
@@ -470,6 +543,7 @@ def sync_database(
                 should_continue = _sync_table(
                     keyspace_name=keyspace_name,
                     table_name=table_name,
+                    source=source,
                     schema_metadata=schema_metadata,
                     sync_state=sync_state,
                     vstream_client=vstream_client,
@@ -512,6 +586,8 @@ def update(configuration: dict, state: dict):
         schema_metadata = builder.build()
 
         shards = mysql_client.get_vitess_shards(source)
+        if not shards:
+            raise RuntimeError(f"No shards found for database '{source.database}'")
         _verify_connectivity(source, mysql_client)
 
         with VStreamClient(source=source, mysql_client=mysql_client) as vstream_client:

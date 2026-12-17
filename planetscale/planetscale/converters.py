@@ -15,6 +15,9 @@ import struct
 # For converting MySQL DATE, DATETIME, and TIMESTAMP values
 from datetime import datetime, timezone
 
+# For mapping MySQL character set IDs announced by VStream to Python encodings
+import pymysql.charset
+
 # For Vitess query.Row and query.Type constants
 from planetscale.proto import query_pb2
 
@@ -29,6 +32,43 @@ _FLOAT32_MAX = 3.4028234663852886e38
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _ISINTEGRAL = query_pb2.ISINTEGRAL
 _TYPE_GEOMETRY = query_pb2.GEOMETRY
+_BINARY_CHARSET_ID = 63
+_CHARSET_ID_MASK = 0xFFFF
+
+
+def decode_field_text(raw, charset_id: int = 0, field_name: str = "") -> str:
+    """
+    Decode raw VStream cell bytes using the MySQL character set ID announced on query.Field.
+    Args:
+        raw: Bytes, memoryview, or str cell payload.
+        charset_id: MySQL collation/charset ID reported by query.Field.charset.
+        field_name: Column name for error diagnostics.
+    Returns:
+        str: Decoded Unicode string.
+    Raises:
+        RuntimeError: if charset_id is unsupported or raw bytes are invalid in that charset.
+    """
+    if isinstance(raw, str):
+        return raw
+    data = raw.tobytes() if isinstance(raw, memoryview) else bytes(raw)
+    masked_id = (charset_id or 0) & _CHARSET_ID_MASK
+    if masked_id in (0, _BINARY_CHARSET_ID):
+        encoding = "utf-8"
+    else:
+        try:
+            encoding = pymysql.charset.charset_by_id(masked_id).encoding
+        except KeyError as exc:
+            raise RuntimeError(
+                f"Column '{field_name}' uses character set id {masked_id}, "
+                "which this connector does not support"
+            ) from exc
+    try:
+        return data.decode(encoding)
+    except (UnicodeDecodeError, LookupError) as exc:
+        raise RuntimeError(
+            f"A value in column '{field_name}' is not valid in its character set "
+            f"(id {masked_id}, {encoding})"
+        ) from exc
 
 
 def clean_string_value(raw) -> str:
@@ -209,14 +249,18 @@ def wkb_to_geojson(raw) -> dict:
     return geom
 
 
-def _convert_string(raw: memoryview, sql_type: int) -> str:
-    """Convert raw Vitess cell bytes into a valid UTF-8 string."""
-    return clean_string_value(raw)
+def _convert_string(
+    raw: memoryview, sql_type: int, charset_id: int = 0, field_name: str = ""
+) -> str:
+    """Convert raw Vitess cell bytes into a Unicode string using the announced MySQL charset."""
+    return decode_field_text(raw, charset_id=charset_id, field_name=field_name)
 
 
-def _convert_boolean(raw: memoryview, sql_type: int) -> bool:
+def _convert_boolean(
+    raw: memoryview, sql_type: int, charset_id: int = 0, field_name: str = ""
+) -> bool:
     """Convert raw Vitess cell bytes into a Python bool."""
-    text = clean_string_value(raw).strip()
+    text = decode_field_text(raw, charset_id=charset_id, field_name=field_name).strip()
     lower = text.lower()
     if lower in ("1", "true", "t"):
         return True
@@ -228,9 +272,11 @@ def _convert_boolean(raw: memoryview, sql_type: int) -> bool:
         raise ValueError(f"failed to serialize DataType_BOOLEAN: {text!r}") from exc
 
 
-def _convert_short(raw: memoryview, sql_type: int) -> int:
+def _convert_short(
+    raw: memoryview, sql_type: int, charset_id: int = 0, field_name: str = ""
+) -> int:
     """Convert raw Vitess cell bytes into a signed 32-bit integer for SHORT columns."""
-    text = clean_string_value(raw)
+    text = decode_field_text(raw, charset_id=charset_id, field_name=field_name)
     try:
         val = int(text)
     except ValueError as exc:
@@ -240,9 +286,9 @@ def _convert_short(raw: memoryview, sql_type: int) -> int:
     return val
 
 
-def _convert_int(raw: memoryview, sql_type: int) -> int:
+def _convert_int(raw: memoryview, sql_type: int, charset_id: int = 0, field_name: str = "") -> int:
     """Convert raw Vitess cell bytes into a signed 32-bit integer for INT columns."""
-    text = clean_string_value(raw)
+    text = decode_field_text(raw, charset_id=charset_id, field_name=field_name)
     try:
         val = int(text)
     except ValueError as exc:
@@ -252,10 +298,12 @@ def _convert_int(raw: memoryview, sql_type: int) -> int:
     return val
 
 
-def _convert_long(raw: memoryview, sql_type: int) -> int:
+def _convert_long(
+    raw: memoryview, sql_type: int, charset_id: int = 0, field_name: str = ""
+) -> int:
     """Convert raw Vitess integral or BIT cell bytes into a signed 64-bit integer."""
     if (sql_type & _ISINTEGRAL) != 0:
-        text = clean_string_value(raw)
+        text = decode_field_text(raw, charset_id=charset_id, field_name=field_name)
         try:
             val = int(text)
         except ValueError as exc:
@@ -266,14 +314,18 @@ def _convert_long(raw: memoryview, sql_type: int) -> int:
     return bit_bytes_to_int64(raw)
 
 
-def _convert_decimal(raw: memoryview, sql_type: int) -> str:
+def _convert_decimal(
+    raw: memoryview, sql_type: int, charset_id: int = 0, field_name: str = ""
+) -> str:
     """Convert raw Vitess DECIMAL cell bytes into a decimal string."""
-    return clean_string_value(raw)
+    return decode_field_text(raw, charset_id=charset_id, field_name=field_name)
 
 
-def _convert_float(raw: memoryview, sql_type: int) -> float:
+def _convert_float(
+    raw: memoryview, sql_type: int, charset_id: int = 0, field_name: str = ""
+) -> float:
     """Convert raw Vitess cell bytes into a 32-bit bounded float."""
-    text = clean_string_value(raw)
+    text = decode_field_text(raw, charset_id=charset_id, field_name=field_name)
     try:
         val = float(text)
     except ValueError as exc:
@@ -283,18 +335,22 @@ def _convert_float(raw: memoryview, sql_type: int) -> float:
     return val
 
 
-def _convert_double(raw: memoryview, sql_type: int) -> float:
+def _convert_double(
+    raw: memoryview, sql_type: int, charset_id: int = 0, field_name: str = ""
+) -> float:
     """Convert raw Vitess cell bytes into an IEEE-754 double."""
-    text = clean_string_value(raw)
+    text = decode_field_text(raw, charset_id=charset_id, field_name=field_name)
     try:
         return float(text)
     except ValueError as exc:
         raise ValueError(f"failed to serialize DataType_DOUBLE: {text!r}") from exc
 
 
-def _convert_naive_date(raw: memoryview, sql_type: int) -> str:
+def _convert_naive_date(
+    raw: memoryview, sql_type: int, charset_id: int = 0, field_name: str = ""
+) -> str:
     """Validate and return a MySQL YYYY-MM-DD date string."""
-    text = clean_string_value(raw)
+    text = decode_field_text(raw, charset_id=charset_id, field_name=field_name)
     try:
         datetime.strptime(text, "%Y-%m-%d")
     except ValueError as exc:
@@ -302,9 +358,11 @@ def _convert_naive_date(raw: memoryview, sql_type: int) -> str:
     return text
 
 
-def _convert_naive_datetime(raw: memoryview, sql_type: int) -> str:
+def _convert_naive_datetime(
+    raw: memoryview, sql_type: int, charset_id: int = 0, field_name: str = ""
+) -> str:
     """Validate and return a MySQL naive datetime string."""
-    text = clean_string_value(raw)
+    text = decode_field_text(raw, charset_id=charset_id, field_name=field_name)
     fmt = "%Y-%m-%d %H:%M:%S.%f" if "." in text else "%Y-%m-%d %H:%M:%S"
     try:
         datetime.strptime(text, fmt)
@@ -313,9 +371,11 @@ def _convert_naive_datetime(raw: memoryview, sql_type: int) -> str:
     return text
 
 
-def _convert_utc_datetime(raw: memoryview, sql_type: int) -> datetime:
+def _convert_utc_datetime(
+    raw: memoryview, sql_type: int, charset_id: int = 0, field_name: str = ""
+) -> datetime:
     """Parse a MySQL TIMESTAMP cell into a timezone-aware UTC datetime."""
-    text = clean_string_value(raw)
+    text = decode_field_text(raw, charset_id=charset_id, field_name=field_name)
     if "0000-00-0" in text:
         return _EPOCH_UTC
     fmt = "%Y-%m-%d %H:%M:%S.%f" if "." in text else "%Y-%m-%d %H:%M:%S"
@@ -326,18 +386,20 @@ def _convert_utc_datetime(raw: memoryview, sql_type: int) -> datetime:
     return dt.replace(tzinfo=timezone.utc)
 
 
-def _convert_binary(raw: memoryview, sql_type: int) -> bytes:
+def _convert_binary(
+    raw: memoryview, sql_type: int, charset_id: int = 0, field_name: str = ""
+) -> bytes:
     """Return raw binary bytes for BLOB/BINARY/VARBINARY columns."""
     return raw.tobytes() if isinstance(raw, memoryview) else bytes(raw)
 
 
-def _convert_json(raw: memoryview, sql_type: int):
+def _convert_json(raw: memoryview, sql_type: int, charset_id: int = 0, field_name: str = ""):
     """Parse a MySQL JSON or WKB GEOMETRY cell into a Python object for CSDK JSON."""
     if sql_type == _TYPE_GEOMETRY:
         return wkb_to_geojson(raw)
 
     # Empty strings are not valid JSON per RFC 8259; convert to NULL for BigQuery compatibility.
-    text = clean_string_value(raw)
+    text = decode_field_text(raw, charset_id=charset_id, field_name=field_name)
     if text == "":
         return None
     try:
@@ -372,13 +434,17 @@ def get_converter(data_type: str):
     return converter
 
 
-def get_enum_converter(enum_values: list):
+def get_enum_converter(enum_values: list, string_values: bool = False):
     """Return a converter for a MySQL ENUM column (handles replication index & copy string)."""
     num_values = len(enum_values)
 
-    def _convert_enum(raw: memoryview, sql_type: int) -> str:
+    def _convert_enum(
+        raw: memoryview, sql_type: int, charset_id: int = 0, field_name: str = ""
+    ) -> str:
         """Convert a MySQL ENUM 1-based replication index or literal copy string."""
-        parsed = clean_string_value(raw)
+        parsed = decode_field_text(raw, charset_id=charset_id, field_name=field_name)
+        if string_values:
+            return parsed
         try:
             index = int(parsed)
         except ValueError:
@@ -392,13 +458,17 @@ def get_enum_converter(enum_values: list):
     return _convert_enum
 
 
-def get_set_converter(set_values: list):
+def get_set_converter(set_values: list, string_values: bool = False):
     """Return a converter for a MySQL SET column (handles uint64 bitmask & copy string)."""
     num_values = len(set_values)
 
-    def _convert_set(raw: memoryview, sql_type: int) -> str:
+    def _convert_set(
+        raw: memoryview, sql_type: int, charset_id: int = 0, field_name: str = ""
+    ) -> str:
         """Convert a MySQL SET uint64 bitmask or comma-separated copy string."""
-        parsed = clean_string_value(raw)
+        parsed = decode_field_text(raw, charset_id=charset_id, field_name=field_name)
+        if string_values:
+            return parsed
         try:
             mask = int(parsed)
             if mask < 0 or mask > 0xFFFFFFFFFFFFFFFF:
@@ -453,51 +523,68 @@ class TableRowSerializer:
         self.table_info = table_info
         self.primary_keys = set(table_info.primary_keys)
         self._column_writers = {}
+        self._string_enum_set_writers = {}
 
         for col_name in table_info.columns:
             enum_or_set = table_info.enums_and_sets.get(col_name)
             if enum_or_set is not None and enum_or_set.column_type == "enum":
                 self._column_writers[col_name] = get_enum_converter(enum_or_set.values)
+                self._string_enum_set_writers[col_name] = get_enum_converter(
+                    enum_or_set.values, string_values=True
+                )
             elif enum_or_set is not None and enum_or_set.column_type == "set":
                 self._column_writers[col_name] = get_set_converter(enum_or_set.values)
+                self._string_enum_set_writers[col_name] = get_set_converter(
+                    enum_or_set.values, string_values=True
+                )
             else:
                 base_type = table_info.base_types[col_name]
                 self._column_writers[col_name] = get_converter(base_type)
 
-    def compile_fields(self, fields: list) -> list:
+    def compile_fields(self, fields: list, enum_set_string_values: bool = None) -> list:
         """Compile Vitess query.Field metadata into a flat execution plan for row serialization.
 
-        Returns list of tuples: (col_index, col_name, sql_type, writer_fn, is_pk).
+        Returns list of tuples: (col_index, col_name, sql_type, charset_id, writer_fn, is_pk).
         """
+        if enum_set_string_values is None:
+            enum_set_string_values = bool(getattr(fields, "enum_set_string_values", False))
         plan = []
         writers = self._column_writers
+        str_writers = self._string_enum_set_writers
         pks = self.primary_keys
         for idx, field in enumerate(fields):
             col_name = field.name
-            writer = writers.get(col_name)
+            writer = str_writers.get(col_name) if enum_set_string_values else None
+            if writer is None:
+                writer = writers.get(col_name)
             if writer is None:
                 raise ValueError(f"no column writer available for {col_name}")
-            plan.append((idx, col_name, field.type, writer, col_name in pks))
+            charset_id = getattr(field, "charset", 0) or 0
+            plan.append((idx, col_name, field.type, charset_id, writer, col_name in pks))
         return plan
 
     def serialize_insert(self, row: query_pb2.Row, compiled_fields: list) -> dict:
         """Serialize a VStream insert/copy row (all columns)."""
         cells = _slice_row_cells(row, len(compiled_fields))
         record = {}
-        for idx, col_name, sql_type, writer, _ in compiled_fields:
+        for idx, col_name, sql_type, charset_id, writer, _ in compiled_fields:
             cell = cells[idx]
-            record[col_name] = None if cell is None else writer(cell, sql_type)
+            record[col_name] = (
+                None if cell is None else writer(cell, sql_type, charset_id, col_name)
+            )
         return record
 
     def serialize_delete(self, row: query_pb2.Row, compiled_fields: list) -> dict:
         """Serialize a VStream delete row (primary keys only; schema_aware_serializer parity)."""
         cells = _slice_row_cells(row, len(compiled_fields))
         record = {}
-        for idx, col_name, sql_type, writer, is_pk in compiled_fields:
+        for idx, col_name, sql_type, charset_id, writer, is_pk in compiled_fields:
             if not is_pk:
                 continue
             cell = cells[idx]
-            record[col_name] = None if cell is None else writer(cell, sql_type)
+            record[col_name] = (
+                None if cell is None else writer(cell, sql_type, charset_id, col_name)
+            )
         return record
 
     def primary_key_changed(
@@ -518,7 +605,7 @@ class TableRowSerializer:
         n = len(compiled_fields)
         before_cells = _slice_row_cells(before_row, n)
         after_cells = _slice_row_cells(after_row, n)
-        for idx, _, _, _, is_pk in compiled_fields:
+        for idx, _, _, _, _, is_pk in compiled_fields:
             if not is_pk:
                 continue
             if before_cells[idx] != after_cells[idx]:
@@ -536,7 +623,7 @@ class TableRowSerializer:
         before_cells = _slice_row_cells(before_row, n)
         after_cells = _slice_row_cells(after_row, n)
         record = {}
-        for idx, col_name, sql_type, writer, is_pk in compiled_fields:
+        for idx, col_name, sql_type, charset_id, writer, is_pk in compiled_fields:
             after_cell = after_cells[idx]
             if not is_pk:
                 before_cell = before_cells[idx]
@@ -545,5 +632,7 @@ class TableRowSerializer:
                 both_present = before_cell is not None and after_cell is not None
                 if both_present and before_cell == after_cell:
                     continue
-            record[col_name] = None if after_cell is None else writer(after_cell, sql_type)
+            record[col_name] = (
+                None if after_cell is None else writer(after_cell, sql_type, charset_id, col_name)
+            )
         return record

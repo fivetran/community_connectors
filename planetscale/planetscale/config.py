@@ -54,14 +54,30 @@ class PlanetScaleSource:
             )
         return parsed
 
+    def configured_shard_list(self) -> list:
+        """
+        Return the deduplicated list of configured shard names, or empty list if unfiltered.
+        Returns:
+            list: Configured shard names in order.
+        """
+        if not self.shards:
+            return []
+        result = []
+        for raw_shard in self.shards.split(","):
+            shard = raw_shard.strip()
+            if shard and shard not in result:
+                result.append(shard)
+        return result
+
     def get_initial_state(self, keyspace_or_database: str, shards: list) -> dict:
         """Return initial wire-compatible ShardStates dict for all target shards."""
+        # For serializing initial TableCursor protobufs into wire-compatible state dicts
         from planetscale.state import table_cursor_to_serialized_cursor
 
         target_shards = list(shards)
 
-        if self.shards:
-            configured_shards = [s.strip() for s in self.shards.split(",") if s.strip()]
+        configured_shards = self.configured_shard_list()
+        if configured_shards:
             found_shards = set(shards)
             for configured in configured_shards:
                 if configured not in found_shards:
