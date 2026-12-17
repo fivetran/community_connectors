@@ -1,0 +1,31 @@
+aws_sqs/README.md
+  58eeb510d7733d02 1-72,74-142
+aws_sqs/connector.py
+  58eeb510d7733d02 1-263
+README.md
+  58eeb510d7733d02 83
+aws_sqs/configuration.json
+  58eeb510d7733d02 1-6
+aws_sqs/pyproject.toml
+  58eeb510d7733d02 1-5,7
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.1.4",
+  "base_commit_sha": "a6c6dcb1afc5af1996d92242c470829711887869",
+  "prompts": {
+    "58eeb510d7733d02": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c0444aa7-e530-447f-85d6-595879a2fd33",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "anushka.parashar <anushka.parashar@fivetran.com>",
+      "messages": [],
+      "total_additions": 419,
+      "total_deletions": 0,
+      "accepted_lines": 417,
+      "overriden_lines": 2
+    }
+  }
+}
