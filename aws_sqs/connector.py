@@ -240,8 +240,10 @@ def update(configuration: dict, state: dict):
         # (https://fivetran.com/docs/connector-sdk/best-practices#optimizingperformancewhenhandlinglargedatasets).
         op.checkpoint(state)
 
-        # Delete the messages only after the checkpoint. If the sync fails before this point,
+        # Delete the messages only after the checkpoint call returns. If the sync fails before this point,
         # the messages become visible again after the visibility timeout and the next sync picks them up.
+        # Amazon SQS cannot replay a deleted message, so a batch that is not persisted after this point is not synced again.
+        # See the "Additional considerations" section of the README for a stricter pattern.
         delete_messages(sqs_client, queue_url, messages)
         synced_count += len(messages)
 

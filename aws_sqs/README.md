@@ -40,7 +40,7 @@ fivetran init --template aws_sqs
 
 - Push-based source support – Uses an Amazon SQS queue as a buffer between a source that pushes events and a connector that syncs on a schedule
 - Batch message processing – Receives messages in batches of up to 10 and never holds more than one batch in memory
-- At-least-once delivery – Deletes messages from the queue only after they are checkpointed, so a failed sync does not lose messages
+- At-least-once delivery – Deletes messages from the queue only after the checkpoint call for their batch returns, so a sync that fails before that point does not lose messages
 - Idempotent writes – Uses the Amazon SQS message ID as the primary key, so a message that is delivered again overwrites the same row
 - Bounded sync duration – Stops when the queue is drained or after 30 minutes, whichever comes first
 
@@ -102,13 +102,13 @@ A queue that receives messages continuously is never empty. To keep each sync bo
 
 ## Data handling
 
-The queue itself tracks which messages are not synced yet, so the connector does not store a cursor in the state. The order of operations for each batch makes the sync safe to interrupt at any point:
+The queue itself tracks which messages are not synced yet, so the connector does not store a cursor in the state. The order of operations for each batch keeps the messages in the queue until the batch is checkpointed:
 
 1. Message retrieval – `receive_messages()` receives a batch. Amazon SQS hides the batch from other consumers for the visibility timeout (5 minutes), but keeps it in the queue.
 2. Record mapping – `build_record()` converts each message into a row. Modify this function to parse the message body into the columns your use case needs.
 3. Data upsert – `update()` upserts each row into the `SQS_MESSAGE` table.
 4. Checkpointing – `update()` checkpoints after every batch.
-5. Message deletion – `delete_messages()` deletes the batch from the queue only after the checkpoint.
+5. Message deletion – `delete_messages()` deletes the batch from the queue only after the checkpoint call returns.
 
 If a sync fails before the messages are deleted, they become visible again after the visibility timeout and the next sync picks them up. This means a message can be delivered more than once. The message ID is the primary key, so a repeated message overwrites the same row instead of creating a duplicate.
 
@@ -137,6 +137,7 @@ The connector creates a single table to store the messages:
 
 - Message retention – Amazon SQS deletes messages that stay in the queue longer than the retention period of the queue (4 days by default, 14 days at most). Schedule the connector to sync more often than the retention period, otherwise messages are lost.
 - Dead-letter queues – If the queue has a dead-letter queue, a message that is received more times than the `maxReceiveCount` of the queue moves to the dead-letter queue. Set `maxReceiveCount` high enough to allow for failed syncs.
+- Deletion is not replayable – Amazon SQS cannot return a message after it is deleted. The connector deletes a batch as soon as the checkpoint call for that batch returns, and it has no later confirmation that the batch reached the destination. If the batch is not persisted after that point, its messages are not synced again. If your use case cannot tolerate this, record the IDs of the synced messages in the state and delete those messages in the next sync, which only receives a state that was saved.
 - Single consumer – A message deleted by one consumer is not available to others. Use a queue that is dedicated to this connector. To deliver the same events to several consumers, publish them to an Amazon SNS topic and subscribe one queue per consumer.
 
 The examples provided are intended to help you effectively use Fivetran's Connector SDK. While we've tested the code, Fivetran cannot be held responsible for any unexpected or negative consequences that may arise from using these examples. For inquiries, please reach out to our Support team.
