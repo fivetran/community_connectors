@@ -60,12 +60,19 @@ def validate_configuration(configuration: dict):
     Args:
         configuration: a dictionary that holds the configuration settings for the connector.
     Raises:
-        ValueError: if any required configuration parameter is missing.
+        ValueError: if any required configuration parameter is missing, blank, not a string or still a placeholder.
     """
     required_configs = ["aws_access_key_id", "aws_secret_access_key", "region", "queue_url"]
     for key in required_configs:
-        if not configuration.get(key):
+        value = configuration.get(key)
+        # Reject missing, non-string and whitespace-only values before they reach the AWS client.
+        if not isinstance(value, str) or not value.strip():
             raise ValueError(f"Missing required configuration value: {key}")
+        # Reject placeholders such as <YOUR_AWS_REGION> that were not replaced in configuration.json.
+        if value.strip().startswith("<") and value.strip().endswith(">"):
+            raise ValueError(
+                f"Replace the placeholder value of the configuration parameter: {key}"
+            )
 
 
 def schema(configuration: dict):
