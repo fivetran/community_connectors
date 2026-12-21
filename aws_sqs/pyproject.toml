@@ -1,0 +1,7 @@
+[project]
+name = "aws-sqs"
+version = "0.1.0"
+description = "This connector demonstrates how to sync data from a push-based source by draining an Amazon SQS queue using the Fivetran Connector SDK."
+dependencies = [
+    "boto3==1.40.59",
+]

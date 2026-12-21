@@ -80,6 +80,7 @@ For SDK installation and setup, visit the main [Fivetran Connector SDK repositor
 ### Message Queues & Streaming
 
 - **Apache Pulsar** ([apache_pulsar](https://github.com/fivetran/community_connectors/tree/main/apache_pulsar)) - Fetch data from Apache Pulsar topics with Reader API
+- **AWS SQS** ([aws_sqs](https://github.com/fivetran/community_connectors/tree/main/aws_sqs)) - Sync messages from a push-based source through an Amazon SQS queue
 - **Google Cloud Pub/Sub** ([gcp_pub_sub](https://github.com/fivetran/community_connectors/tree/main/gcp_pub_sub)) - Sync data from Google Cloud Pub/Sub
 - **RabbitMQ** ([rabbitmq](https://github.com/fivetran/community_connectors/tree/main/rabbitmq)) - Sync messages from RabbitMQ queues
 - **Solace** ([solace](https://github.com/fivetran/community_connectors/tree/main/solace)) - Sync messages from Solace queue
