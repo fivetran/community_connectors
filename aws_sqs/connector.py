@@ -148,11 +148,12 @@ def create_sqs_client(configuration: dict):
     Returns:
         An Amazon SQS client.
     """
+    # Strip the values, as validate_configuration does, so that stray whitespace does not reach AWS.
     return boto3.client(
         "sqs",
-        aws_access_key_id=configuration["aws_access_key_id"],
-        aws_secret_access_key=configuration["aws_secret_access_key"],
-        region_name=configuration["region"],
+        aws_access_key_id=configuration["aws_access_key_id"].strip(),
+        aws_secret_access_key=configuration["aws_secret_access_key"].strip(),
+        region_name=configuration["region"].strip(),
         config=Config(retries={"max_attempts": __MAX_ATTEMPTS, "mode": "standard"}),
     )
 
@@ -266,7 +267,7 @@ def update(configuration: dict, state: dict):
     # Validate the configuration to ensure it contains all required values.
     validate_configuration(configuration=configuration)
 
-    queue_url = configuration["queue_url"]
+    queue_url = configuration["queue_url"].strip()
     sqs_client = create_sqs_client(configuration)
 
     # Amazon SQS cannot return a deleted message, and a checkpoint call that returns does not prove that
