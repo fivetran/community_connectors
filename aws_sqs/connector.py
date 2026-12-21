@@ -326,8 +326,9 @@ def update(configuration: dict, state: dict):
                 # the queue because its saved receipt handle was no longer the most recent one. Delete it with the new one.
                 redelivered_receipt_handles[message_id] = message["ReceiptHandle"]
             elif message_id in pending_deletes:
-                # This sync already upserted the message and its checkpoint is not confirmed yet. Leave it in the queue.
-                continue
+                # This sync already upserted the message and its checkpoint is not confirmed yet. Leave it in the queue,
+                # and save the new receipt handle, because only the most recent one deletes the message.
+                pending_deletes[message_id] = message["ReceiptHandle"]
             else:
                 # The 'upsert' operation is used to insert or update data in the destination table.
                 # The first argument is the name of the destination table.
@@ -343,10 +344,8 @@ def update(configuration: dict, state: dict):
                 deleted_ids.add(message_id)
                 deleted_in_batch += 1
 
-        # A batch with nothing to upsert and nothing to delete only holds messages that this sync already upserted.
-        if not upserted_in_batch and not deleted_in_batch:
-            log.info("The remaining messages wait for a later sync")
-            break
+        # A standard queue can deliver a message more than once, so a batch can hold only messages that this sync
+        # already upserted. New messages can still follow, so the sync keeps reading until the queue returns no message.
 
         synced_count += upserted_in_batch
         processed_since_checkpoint += upserted_in_batch + deleted_in_batch
