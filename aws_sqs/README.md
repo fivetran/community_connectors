@@ -59,7 +59,7 @@ The connector requires the following configuration parameters:
 
 - `aws_access_key_id` – Access key ID of the IAM user the connector uses to read the queue
 - `aws_secret_access_key` – Secret access key of the IAM user
-- `region` – AWS region of the queue, for example, `us-east-1`
+- `region` – AWS region of the queue, for example, `us-east-1`. It must match the region in the `queue_url`
 - `queue_url` – URL of the queue, for example, `https://sqs.us-east-1.amazonaws.com/123456789012/my-queue`
 
 > Note: When submitting connector code as a community connector in the open-source [Community Connector repository](https://github.com/fivetran/community_connectors/tree/main), ensure the `configuration.json` file has placeholder values. When adding the connector to your production repository, ensure that the `configuration.json` file is not checked into version control to protect sensitive information.
@@ -110,37 +110,34 @@ Amazon SQS cannot return a message after it is deleted, and a checkpoint call th
 1. Message retrieval – `receive_messages()` receives a batch. Amazon SQS hides the batch from other consumers for the visibility timeout (35 minutes), but keeps it in the queue.
 2. Record mapping – `build_record()` converts each message into a row. Modify this function to parse the message body into the columns your use case needs.
 3. Data upsert – `update()` upserts each row into the `SQS_MESSAGE` table. It saves the message ID and the receipt handle of the message in the state. It does not delete the message.
-4. Checkpointing – `update()` checkpoints the state, which holds the synced messages that are still in the queue.
-5. Message deletion – The next sync starts with the state that Fivetran passed to it. Fivetran only passes a state that it saved, so the messages in it are known to be in the destination. `delete_messages()` deletes them with the saved receipt handles before the sync reads new messages.
+4. Checkpointing – `update()` checkpoints the state, which holds the messages that the sync upserted.
+5. Message deletion – The next sync starts with the state that Fivetran passed to it. Fivetran only passes a state that it saved, so the messages in it are known to be in the destination. `delete_messages()` deletes them with the saved receipt handles before the sync reads new messages, and the sync then removes them from the state.
 
 If a sync fails, or its checkpoint is not saved, the next sync does not find the messages in its state. It does not delete them. Amazon SQS delivers them again when the visibility timeout expires, and the connector upserts them again. The message ID is the primary key, so they overwrite the same rows instead of creating duplicates.
 
-Amazon SQS only accepts the most recent receipt handle of a message. If a message is received again before the next sync, for example, by another consumer, the saved receipt handle no longer deletes it. In that case, the connector receives the message again, recognizes its ID, and deletes it with the new receipt handle instead of upserting it.
+Amazon SQS only accepts the most recent receipt handle of a message. If a message is received again before the next sync, for example, by another consumer, the saved receipt handle no longer deletes it. If the connector receives the message again in the sync that tried to delete it, it recognizes the ID and deletes the message with the new receipt handle instead of upserting it. If the message is delivered again in a later sync, the connector upserts it onto the same row, and the sync after that deletes it.
 
-The state has the following format. `synced_at` is the time, in epoch seconds, when the message was synced:
+The state maps the ID of each message to its receipt handle:
 
 ```json
 {
   "pending_delete_messages": {
-    "5fea7756-0ea4-451a-a703-a558b933e274": {
-      "receipt_handle": "AQEBwJnKyrHigUMZj6rYigCgxlaS3SLy0a...",
-      "synced_at": 1766300000
-    }
+    "5fea7756-0ea4-451a-a703-a558b933e274": "AQEBwJnKyrHigUMZj6rYigCgxlaS3SLy0a..."
   }
 }
 ```
 
 The connector keeps the state small in two ways:
 
-- It stops reading new messages when 5,000 synced messages wait for deletion (`__MAX_PENDING_DELETE_MESSAGES`). The remaining messages stay in the queue, visible, and the next sync continues with them. One sync therefore delivers at most 5,000 messages.
-- `load_pending_deletes()` drops the messages that were synced more than 14 days ago, the longest time Amazon SQS keeps a message.
+- The state only holds the messages of the most recent sync. Each sync makes one attempt to delete the messages that the previous sync saved and then removes all of them from the state, including a message that was not deleted. A message that is no longer in the queue therefore cannot stay in the state.
+- A sync stops reading new messages after it upserted 5,000 messages (`__MAX_PENDING_DELETE_MESSAGES`). The remaining messages stay in the queue, visible, and the next sync continues with them.
 
 ## Error handling
 
-- Configuration validation – `validate_configuration()` raises a `ValueError` when a required configuration parameter is missing, blank, not a string, or still a placeholder
+- Configuration validation – `validate_configuration()` raises a `ValueError` when a required configuration parameter is missing, blank, not a string, or still a placeholder, and when the `region` differs from the region in a standard `queue_url`
 - Transient failures – The Amazon SQS client created in `create_sqs_client()` retries throttled requests and transient failures up to 5 times with exponential backoff
 - Request failures – `receive_messages()` and `delete_messages()` catch the client errors that remain after the retries and re-raise them as a `RuntimeError` with a contextual message
-- Partial delete failures – `delete_messages()` logs a warning when some messages of a batch are not deleted. They stay in the state, and the connector deletes them when they are delivered again
+- Partial delete failures – `delete_messages()` logs a warning when some messages of a batch are not deleted. Amazon SQS delivers them again after their visibility timeout. The connector then deletes them, or upserts them onto the same rows and deletes them in the following sync
 
 ## Tables created
 
