@@ -1,0 +1,23 @@
+aws_sqs/connector.py
+  f97562f925944a17 151,154-156,270
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.1.4",
+  "base_commit_sha": "8ec1fd94fa689e83b778e8b3d226e0e18835cb3a",
+  "prompts": {
+    "f97562f925944a17": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "617535da-ed9d-4613-bc7a-9e7b261ed7ef",
+        "model": "claude-fable-5-2"
+      },
+      "human_author": "anushka.parashar <anushka.parashar@fivetran.com>",
+      "messages": [],
+      "total_additions": 5,
+      "total_deletions": 4,
+      "accepted_lines": 5,
+      "overriden_lines": 0
+    }
+  }
+}
