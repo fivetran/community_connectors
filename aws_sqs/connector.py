@@ -1,5 +1,6 @@
 """This connector demonstrates how to sync data from a push-based source using Amazon SQS.
 The source pushes messages to an SQS queue at any time, and each sync drains the messages that are waiting in the queue.
+A message is deleted from the queue only by a later sync, after Fivetran saved the checkpoint of the sync that read it.
 See the Technical Reference documentation (https://fivetran.com/docs/connector-sdk/technical-reference)
 and the Best Practices documentation (https://fivetran.com/docs/connector-sdk#connectordevelopmentbestpractices) for details
 """
@@ -41,13 +42,28 @@ __MAX_MESSAGES_PER_RECEIVE = 10
 # Waiting (long polling) makes an empty response a reliable signal that the queue is drained.
 __WAIT_TIME_SECONDS = 5
 
-# Number of seconds a received message stays hidden from other consumers.
-# It must be longer than the time needed to upsert, checkpoint and delete one batch of messages.
-__VISIBILITY_TIMEOUT_SECONDS = 300
-
 # Maximum number of seconds one sync spends draining the queue.
 # A queue that receives messages continuously is never empty, so the sync stops here and the next sync continues.
 __MAX_SYNC_DURATION_SECONDS = 1800
+
+# Number of seconds a received message stays hidden from other consumers.
+# A synced message stays in the queue until a later sync deletes it, so it must stay hidden for the rest of the sync
+# that received it. This is why the visibility timeout is longer than the maximum sync duration.
+__VISIBILITY_TIMEOUT_SECONDS = __MAX_SYNC_DURATION_SECONDS + 300
+
+# Key of the state entry that maps the ID of each synced message that is still in the queue to the time it was synced
+__PENDING_DELETE_STATE_KEY = "pending_delete_message_ids"
+
+# Maximum number of synced messages that can wait for deletion. It bounds the size of the state.
+# When the limit is reached, the sync stops reading new messages until a later sync deletes the waiting ones.
+__MAX_PENDING_DELETE_MESSAGES = 10000
+
+# Number of seconds after which the ID of a synced message is dropped from the state.
+# Amazon SQS keeps a message for at most 14 days, so an older ID belongs to a message that is no longer in the queue.
+__PENDING_DELETE_RETENTION_SECONDS = 14 * 24 * 60 * 60
+
+# Number of processed messages after which the sync checkpoints the state
+__CHECKPOINT_INTERVAL_MESSAGES = 1000
 
 # Maximum number of attempts the Amazon SQS client makes for one request, with exponential backoff between attempts
 __MAX_ATTEMPTS = 5
@@ -175,12 +191,13 @@ def build_record(message: dict):
 def delete_messages(sqs_client, queue_url: str, messages: list):
     """
     Delete one batch of messages from the queue so that they are not delivered again.
-    A message that fails to be deleted is delivered again after the visibility timeout.
-    This is safe, because upserting the same message ID again overwrites the same row.
+    A message that fails to be deleted is delivered again after the visibility timeout, and a later sync deletes it.
     Args:
         sqs_client: the Amazon SQS client.
         queue_url: the URL of the queue to delete messages from.
         messages: the messages to delete.
+    Returns:
+        A list with the IDs of the messages that were deleted.
     Raises:
         RuntimeError: if the delete request fails.
     """
@@ -196,6 +213,33 @@ def delete_messages(sqs_client, queue_url: str, messages: list):
     failed_count = len(response.get("Failed", []))
     if failed_count:
         log.warning(f"{failed_count} message(s) were not deleted and will be delivered again")
+
+    # The Id of each entry is the position of its message in the batch.
+    return [messages[int(entry["Id"])]["MessageId"] for entry in response.get("Successful", [])]
+
+
+def load_pending_deletes(state: dict):
+    """
+    Read the IDs of the messages that an earlier sync synced but did not delete yet.
+    Fivetran only passes a state that it saved, so every ID in it belongs to a message that reached the destination.
+    Args:
+        state: a dictionary containing state information from previous runs.
+    Returns:
+        A dictionary that maps each message ID to the time, in epoch seconds, when the message was synced.
+    """
+    oldest_allowed = int(time.time()) - __PENDING_DELETE_RETENTION_SECONDS
+    saved = state.get(__PENDING_DELETE_STATE_KEY, {})
+
+    # Drop the IDs of messages that Amazon SQS no longer keeps, so that the state does not grow without bound.
+    pending_deletes = {
+        message_id: synced_at
+        for message_id, synced_at in saved.items()
+        if synced_at > oldest_allowed
+    }
+    expired_count = len(saved) - len(pending_deletes)
+    if expired_count:
+        log.warning(f"Dropped {expired_count} expired message ID(s) from the state")
+    return pending_deletes
 
 
 def update(configuration: dict, state: dict):
@@ -216,38 +260,81 @@ def update(configuration: dict, state: dict):
     queue_url = configuration["queue_url"]
     sqs_client = create_sqs_client(configuration)
 
+    # Amazon SQS cannot return a deleted message, and a checkpoint call that returns does not prove that
+    # Fivetran saved the batch. So the connector never deletes a message in the sync that upserts it.
+    # It records the message ID in the state and leaves the message in the queue. A later sync receives
+    # the message again, finds its ID in the saved state, and only then deletes it.
+    pending_deletes = load_pending_deletes(state)
+
+    # IDs that were in the saved state when this sync started. Only these messages are safe to delete.
+    confirmed_ids = set(pending_deletes)
+
     synced_count = 0
+    deleted_count = 0
+    processed_since_checkpoint = 0
     sync_deadline = time.monotonic() + __MAX_SYNC_DURATION_SECONDS
 
-    # A push-based source has no cursor to resume from: the queue holds exactly the messages that are not synced yet.
-    # Each iteration handles one small batch, so the connector never holds more than one batch in memory.
+    # Each iteration handles one small batch, so the connector never holds more than one batch of messages in memory.
     while time.monotonic() < sync_deadline:
         messages = receive_messages(sqs_client, queue_url)
 
-        # An empty response after long polling means the queue is drained, so the sync is complete.
+        # An empty response after long polling means no message is visible, so the sync is complete.
         if not messages:
             break
 
+        confirmed_messages = []
+        upserted_in_batch = 0
         for message in messages:
-            # The 'upsert' operation is used to insert or update data in the destination table.
-            # The first argument is the name of the destination table.
-            # The second argument is a dictionary containing the record to be upserted.
-            op.upsert(table=__TABLE_NAME, data=build_record(message))
+            message_id = message["MessageId"]
 
-        # Save the progress by checkpointing the state. This tells Fivetran it is safe to write the batch to the destination.
-        # The state is unchanged, because the queue itself tracks which messages are not synced yet.
-        # Learn more about how and where to checkpoint by reading our best practices documentation
-        # (https://fivetran.com/docs/connector-sdk/best-practices#optimizingperformancewhenhandlinglargedatasets).
-        op.checkpoint(state)
+            if message_id in confirmed_ids:
+                # An earlier sync upserted this message and its checkpoint was saved, so it can be deleted.
+                confirmed_messages.append(message)
+            elif message_id in pending_deletes:
+                # This sync already upserted the message and its checkpoint is not confirmed yet. Leave it in the queue.
+                continue
+            elif len(pending_deletes) < __MAX_PENDING_DELETE_MESSAGES:
+                # The 'upsert' operation is used to insert or update data in the destination table.
+                # The first argument is the name of the destination table.
+                # The second argument is a dictionary containing the record to be upserted.
+                op.upsert(table=__TABLE_NAME, data=build_record(message))
+                pending_deletes[message_id] = int(time.time())
+                upserted_in_batch += 1
+            # Otherwise too many messages wait for deletion. The message stays in the queue for a later sync.
 
-        # Delete the messages only after the checkpoint call returns. If the sync fails before this point,
-        # the messages become visible again after the visibility timeout and the next sync picks them up.
-        # Amazon SQS cannot replay a deleted message, so a batch that is not persisted after this point is not synced again.
-        # See the "Additional considerations" section of the README for a stricter pattern.
-        delete_messages(sqs_client, queue_url, messages)
-        synced_count += len(messages)
+        deleted_in_batch = 0
+        if confirmed_messages:
+            for message_id in delete_messages(sqs_client, queue_url, confirmed_messages):
+                pending_deletes.pop(message_id, None)
+                confirmed_ids.discard(message_id)
+                deleted_in_batch += 1
 
-    log.info(f"Synced {synced_count} message(s) from the queue")
+        # A batch with nothing to upsert and nothing to delete means the remaining messages must wait for a later sync.
+        if not upserted_in_batch and not deleted_in_batch:
+            log.info("The remaining messages wait for a later sync")
+            break
+
+        synced_count += upserted_in_batch
+        deleted_count += deleted_in_batch
+        processed_since_checkpoint += upserted_in_batch + deleted_in_batch
+
+        if processed_since_checkpoint >= __CHECKPOINT_INTERVAL_MESSAGES:
+            # Save the progress by checkpointing the state. This tells Fivetran it is safe to write the data to the destination.
+            # The state holds the IDs of the synced messages that are still in the queue.
+            # Learn more about how and where to checkpoint by reading our best practices documentation
+            # (https://fivetran.com/docs/connector-sdk/best-practices#optimizingperformancewhenhandlinglargedatasets).
+            op.checkpoint({__PENDING_DELETE_STATE_KEY: pending_deletes})
+            processed_since_checkpoint = 0
+
+    # Save the progress by checkpointing the state. This tells Fivetran it is safe to write the data to the destination.
+    # The messages upserted in this sync are deleted by a later sync, once this state is passed back to the connector.
+    # Learn more about how and where to checkpoint by reading our best practices documentation
+    # (https://fivetran.com/docs/connector-sdk/best-practices#optimizingperformancewhenhandlinglargedatasets).
+    op.checkpoint({__PENDING_DELETE_STATE_KEY: pending_deletes})
+
+    log.info(
+        f"Synced {synced_count} message(s) and deleted {deleted_count} message(s) that an earlier sync saved"
+    )
 
 
 # Create the connector object using the schema and update functions
