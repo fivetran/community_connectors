@@ -40,6 +40,7 @@ fivetran init --template taskade
 - Re-imports all rows on every sync, because the Taskade list endpoints have no filter for changed records. A deferred truncate soft-deletes the rows that a successful sync no longer sees, such as a deleted task or project.
 - Skips a folder or project that answers HTTP 403 or 404, logs a warning, and continues the sync.
 - Retries rate limits (HTTP 429), server errors, timeouts and connection errors, and waits for the time in the `RateLimit-Reset` or `Retry-After` header.
+- Reads the workspace, folder and project lists one item at a time from the response stream, and keeps only their ids in memory.
 - Checkpoints after each page of tasks, so memory use stays flat for large projects.
 
 ## Configuration file
@@ -55,6 +56,17 @@ The connector requires the following configuration parameter:
 
 > Note: When submitting connector code as a community connector in the open-source [Community Connector repository](https://github.com/fivetran/community_connectors/tree/main), ensure the `configuration.json` file has placeholder values. When adding the connector to your production repository, ensure that the `configuration.json` file is not checked into version control to protect sensitive information.
 
+## Requirements file
+The `pyproject.toml` file lists the one library that the connector needs besides `requests`: `ijson`, which reads the items of a list from the response one at a time.
+
+```toml
+dependencies = [
+    "ijson==3.6.0",
+]
+```
+
+> Note: [Some packages](https://fivetran.com/docs/connector-sdk/technical-reference#preinstalledpackages) are pre-installed in the Connector SDK runtime environment. To avoid dependency conflicts, do not declare them in your `pyproject.toml`.
+
 ## Authentication
 The connector sends a Taskade personal access token as a bearer token on every request (`Authorization: Bearer <access_token>`). Refer to `build_session()`.
 
@@ -68,7 +80,7 @@ To get a token, do the following:
 The connector reads only what the token owner can read.
 
 ## Pagination
-The workspace, folder and project lists come in a single response. The task list uses cursor pagination. The connector requests up to 1000 tasks with the `limit` parameter. While the response has `hasMore` set to true, it sends `nextCursor` as the `after` parameter to get the next page. Refer to `sync_tasks()`.
+The workspace, folder and project lists come in a single response. The connector parses that response as it arrives and upserts each item. Refer to `sync_list()` and `stream_items()`. The task list uses cursor pagination. The connector requests up to 1000 tasks with the `limit` parameter. While the response has `hasMore` set to true, it sends `nextCursor` as the `after` parameter to get the next page. Refer to `sync_tasks()`.
 
 ## Data handling
 The connector walks the hierarchy from the top. Refer to `update()`, `sync_folders()`, `sync_projects()` and `sync_tasks()`.
@@ -81,10 +93,11 @@ The connector walks the hierarchy from the top. Refer to `update()`, `sync_folde
 Each record is upserted as it arrives. At the start of each sync, the connector calls `op.truncate(table, deferred=True)` for all four tables. The SDK applies the truncate only after `update()` returns successfully. It soft-deletes (`_fivetran_deleted = true`) only the rows that were not upserted again in this sync. If a sync fails, no rows are deleted.
 
 ## Error handling
-Refer to `fetch_json()`, `wait_before_retry()` and `raise_permanent_error()`.
+Refer to `send_request()`, `sync_list()`, `wait_before_retry()` and `raise_permanent_error()`.
 
 - Rate limits - HTTP 429 is retried after the number of seconds in the `RateLimit-Reset` or `Retry-After` header. A server error that sends `Retry-After` waits for that time too.
 - Transient errors - HTTP 5xx responses, timeouts and connection errors are retried with exponential backoff (2, 4, 8 and 16 seconds), up to 5 attempts.
+- Interrupted lists - a workspace, folder or project list that stops part way is read again from its first item, up to 5 attempts.
 - Authentication errors - HTTP 401 fails the sync at once with a message that points to the `access_token` value.
 - Missing access - HTTP 403 or 404 on a folder or project skips that folder or project and logs a warning.
 - Other client errors fail the sync with the message from the API.

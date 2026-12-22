@@ -20,8 +20,14 @@ from fivetran_connector_sdk import Logging as log
 # For supporting Data operations like upsert(), update(), delete() and checkpoint()
 from fivetran_connector_sdk import Operations as op
 
+# For reading the items of a list one at a time from the response stream
+import ijson
+
 # For making HTTP requests to the Taskade API (pre-installed in the Connector SDK runtime)
 import requests
+
+# For the errors raised while a streamed response body is read (installed with requests)
+import urllib3
 
 # Constants for API configuration
 __BASE_URL = "https://www.taskade.com/api/v1"  # Taskade REST API v1
@@ -133,15 +139,9 @@ def update(configuration: dict, state: dict):
     for table in __TABLES:
         op.truncate(table, deferred=True)
 
-    workspaces = fetch_items(session, "/workspaces")
-    for workspace in workspaces:
-        # The 'upsert' operation is used to insert or update data in the destination table.
-        # The first argument is the name of the destination table.
-        # The second argument is a dictionary containing the record to be upserted.
-        op.upsert(
-            table=__WORKSPACE_TABLE, data={"id": workspace["id"], "name": workspace.get("name")}
-        )
-        sync_folders(session, workspace["id"], state)
+    workspace_ids = sync_list(session, "/workspaces", __WORKSPACE_TABLE, build_workspace_row)
+    for workspace_id in workspace_ids:
+        sync_folders(session, workspace_id, state)
 
     # Save the progress by checkpointing the state. This is important for ensuring that the sync process can resume
     # from the correct position in case of next sync or interruptions.
@@ -163,16 +163,15 @@ def sync_folders(session: requests.Session, workspace_id: str, state: dict):
         workspace_id: The id of the workspace.
         state: The state dictionary, passed to each checkpoint.
     """
-    folders = fetch_items(session, f"/workspaces/{workspace_id}/folders", is_skippable=True)
-    for folder in folders:
-        # The 'upsert' operation is used to insert or update data in the destination table.
-        # The first argument is the name of the destination table.
-        # The second argument is a dictionary containing the record to be upserted.
-        op.upsert(
-            table=__FOLDER_TABLE,
-            data={"id": folder["id"], "workspace_id": workspace_id, "name": folder.get("name")},
-        )
-        sync_projects(session, workspace_id, folder["id"], state)
+    folder_ids = sync_list(
+        session,
+        f"/workspaces/{workspace_id}/folders",
+        __FOLDER_TABLE,
+        lambda folder: build_folder_row(folder, workspace_id),
+        is_skippable=True,
+    )
+    for folder_id in folder_ids:
+        sync_projects(session, workspace_id, folder_id, state)
 
 
 def sync_projects(session: requests.Session, workspace_id: str, folder_id: str, state: dict):
@@ -184,13 +183,38 @@ def sync_projects(session: requests.Session, workspace_id: str, folder_id: str, 
         folder_id: The id of the folder.
         state: The state dictionary, passed to each checkpoint.
     """
-    projects = fetch_items(session, f"/folders/{folder_id}/projects", is_skippable=True)
-    for project in projects:
-        # The 'upsert' operation is used to insert or update data in the destination table.
-        # The first argument is the name of the destination table.
-        # The second argument is a dictionary containing the record to be upserted.
-        op.upsert(table=__PROJECT_TABLE, data=build_project_row(project, folder_id, workspace_id))
-        sync_tasks(session, project["id"], state)
+    project_ids = sync_list(
+        session,
+        f"/folders/{folder_id}/projects",
+        __PROJECT_TABLE,
+        lambda project: build_project_row(project, folder_id, workspace_id),
+        is_skippable=True,
+    )
+    for project_id in project_ids:
+        sync_tasks(session, project_id, state)
+
+
+def build_workspace_row(workspace: dict):
+    """
+    Map a workspace from the API to a row of the workspace table.
+    Args:
+        workspace: A workspace object from the API.
+    Returns:
+        A dictionary for the workspace table.
+    """
+    return {"id": workspace["id"], "name": workspace.get("name")}
+
+
+def build_folder_row(folder: dict, workspace_id: str):
+    """
+    Map a folder from the API to a row of the folder table.
+    Args:
+        folder: A folder object from the API.
+        workspace_id: The id of the workspace that holds the folder.
+    Returns:
+        A dictionary for the folder table.
+    """
+    return {"id": folder["id"], "workspace_id": workspace_id, "name": folder.get("name")}
 
 
 def build_project_row(project: dict, folder_id: str, workspace_id: str):
@@ -290,27 +314,94 @@ def build_session(access_token: str):
     return session
 
 
-def fetch_items(session: requests.Session, path: str, is_skippable: bool = False):
+def sync_list(
+    session: requests.Session, path: str, table: str, build_row, is_skippable: bool = False
+):
     """
-    GET a list endpoint and return its `items`.
+    Upsert the items of a list endpoint that has no pagination, one item at a time.
+    The body is parsed as it arrives, and only the ids stay in memory. The caller syncs the children
+    after the whole list is read, so the response does not stay open during other requests.
+    A read that fails part way is retried from the first item. Upserts make it safe to write the
+    same rows twice.
+    Args:
+        session: The authenticated HTTP session.
+        path: The endpoint path, relative to the API base URL.
+        table: The name of the destination table.
+        build_row: A function that maps an item from the API to a row of the table.
+        is_skippable: True when a 403 or 404 response skips this parent instead of failing the sync.
+    Returns:
+        The ids of the items, or an empty list for a skipped parent.
+    Raises:
+        RuntimeError: if the list cannot be read after every retry.
+    """
+    last_error = None
+    for attempt in range(1, __MAX_RETRIES + 1):
+        ids = []
+        try:
+            for item in stream_items(session, path, is_skippable):
+                # The 'upsert' operation is used to insert or update data in the destination table.
+                # The first argument is the name of the destination table.
+                # The second argument is a dictionary containing the record to be upserted.
+                op.upsert(table=table, data=build_row(item))
+                ids.append(item["id"])
+            return ids
+        except (
+            requests.RequestException,
+            urllib3.exceptions.HTTPError,
+            ijson.IncompleteJSONError,
+        ) as error:
+            last_error = error
+            wait_before_retry(attempt, f"Reading {path} stopped after {len(ids)} items: {error}")
+    raise RuntimeError(f"Giving up on {path} after {__MAX_RETRIES} attempts: {last_error}")
+
+
+def stream_items(session: requests.Session, path: str, is_skippable: bool):
+    """
+    GET a list endpoint and yield its `items` one at a time from the response stream.
     Args:
         session: The authenticated HTTP session.
         path: The endpoint path, relative to the API base URL.
         is_skippable: True when a 403 or 404 response skips this parent instead of failing the sync.
     Returns:
-        The list of items, or an empty list for a skipped parent.
+        A generator of the items, empty for a skipped parent.
     """
-    body = fetch_json(session, path, None, is_skippable=is_skippable)
-    if body is None:
-        return []
-    return body.get("items") or []
+    response = send_request(session, path, None, is_skippable=is_skippable, stream=True)
+    if response is None:
+        return
+    with response:
+        # Let urllib3 decompress the body while it is read.
+        response.raw.decode_content = True
+        yield from ijson.items(response.raw, "items.item", use_float=True)
 
 
 def fetch_json(
     session: requests.Session, path: str, params: dict = None, is_skippable: bool = False
 ):
     """
-    GET a JSON resource from the Taskade API with retries and exponential backoff.
+    GET a JSON resource from the Taskade API and decode the whole body.
+    Args:
+        session: The authenticated HTTP session.
+        path: The endpoint path, relative to the API base URL.
+        params: Optional query parameters.
+        is_skippable: True when a 403 or 404 response skips this parent instead of failing the sync.
+    Returns:
+        The decoded JSON response body, or None for a skipped parent.
+    """
+    response = send_request(session, path, params, is_skippable=is_skippable)
+    if response is None:
+        return None
+    return response.json()
+
+
+def send_request(
+    session: requests.Session,
+    path: str,
+    params: dict = None,
+    is_skippable: bool = False,
+    stream: bool = False,
+):
+    """
+    Send a GET request to the Taskade API with retries and exponential backoff.
     Rate limits (429), server errors (5xx), timeouts and connection errors are retried.
     A 401 response fails the sync at once. Other 4xx responses fail the sync, except a 403 or 404
     on a skippable path, which is logged and skipped.
@@ -319,8 +410,9 @@ def fetch_json(
         path: The endpoint path, relative to the API base URL.
         params: Optional query parameters.
         is_skippable: True when a 403 or 404 response skips this parent instead of failing the sync.
+        stream: True to leave the body unread, so the caller can read it in pieces.
     Returns:
-        The decoded JSON response body, or None for a skipped parent.
+        The successful response, or None for a skipped parent.
     Raises:
         RuntimeError: on a permanent client error or when every retry attempt has failed.
     """
@@ -328,18 +420,21 @@ def fetch_json(
     last_error = None
     for attempt in range(1, __MAX_RETRIES + 1):
         try:
-            response = session.get(url, params=params, timeout=__REQUEST_TIMEOUT_SECONDS)
+            response = session.get(
+                url, params=params, timeout=__REQUEST_TIMEOUT_SECONDS, stream=stream
+            )
         except (requests.ConnectionError, requests.Timeout) as error:
             last_error = error
             wait_before_retry(attempt, f"Network error on {path}: {error}")
             continue
 
         if response.ok:
-            return response.json()
+            return response
 
         if response.status_code == __RATE_LIMIT_STATUS_CODE or (
             response.status_code >= __SERVER_ERROR_MIN_STATUS
         ):
+            response.close()
             last_error = requests.HTTPError(f"HTTP {response.status_code} for {path}")
             wait_before_retry(
                 attempt, f"HTTP {response.status_code} on {path}", get_retry_after(response)
@@ -347,6 +442,7 @@ def fetch_json(
             continue
 
         if is_skippable and response.status_code in __SKIPPABLE_STATUS_CODES:
+            response.close()
             log.warning(f"Skipping {path}: the API answered HTTP {response.status_code}")
             return None
 
