@@ -248,6 +248,33 @@ def _handle_5xx(response, retry_count_5xx, max_retries_5xx, endpoint_path):
     return retry_count_5xx
 
 
+def _handle_connection_error(error, retry_count_connection, max_retries_connection, endpoint_path):
+    """
+    Handle a connection-level failure (connection reset or aborted, timeout, truncated
+    chunked body) with the same exponential backoff as a 5xx (10s, 20s, 40s, 80s), or
+    re-raise once max_retries_connection is exhausted. These errors raise from rq.get()
+    itself, so they never reach the status-code handling in get_api_response() - without
+    this, a single TCP reset from Toast partway through a page failed the whole sync.
+    Re-requesting the same page is safe because every call there is an idempotent GET.
+    :param error: the requests exception raised by rq.get()
+    :param retry_count_connection: how many connection-level retries have been made so far
+    :param max_retries_connection: how many connection-level retries to allow
+    :param endpoint_path: the URL being requested, for log messages
+    :return: the incremented retry count
+    """
+    if retry_count_connection >= max_retries_connection:
+        log.error(f"Connection error - Max retries reached for {endpoint_path}: {error}")
+        raise error
+    wait_time = 10 * (2**retry_count_connection)
+    retry_count_connection += 1
+    log.warning(
+        f"Connection error ({type(error).__name__}), retrying "
+        f"{retry_count_connection}/{max_retries_connection} in {wait_time}s: {endpoint_path}"
+    )
+    time.sleep(wait_time)
+    return retry_count_connection
+
+
 def get_api_response(
     endpoint_path, headers, configuration=None, base_url=None, state=None, **kwargs
 ):
@@ -259,6 +286,10 @@ def get_api_response(
     - Skips the endpoint if a 403 Forbidden response is received.
     - Handles rate-limiting (429) and retries accordingly.
     - Retries transient server errors (5xx) with exponential backoff (10s, 20s, 40s, 80s).
+    - Retries connection-level failures (connection reset or aborted, timeout, truncated
+      chunked body) with the same backoff. These raise from rq.get() itself, so they never
+      reach the status-code handling - previously a single TCP reset from Toast partway
+      through a page failed the whole sync.
     - Logs and returns API responses.
 
     :param endpoint_path: API URL
@@ -283,8 +314,23 @@ def get_api_response(
     max_retries_5xx = 4  # Limit retries for transient server errors
     retry_count_5xx = 0
 
+    max_retries_connection = 4  # Limit retries for connection-level failures
+    retry_count_connection = 0
+
     while True:
-        response = rq.get(endpoint_path, headers=headers, data=timerange_data, params=params)
+        try:
+            response = rq.get(endpoint_path, headers=headers, data=timerange_data, params=params)
+        except (
+            rq.exceptions.ConnectionError,
+            rq.exceptions.Timeout,
+            rq.exceptions.ChunkedEncodingError,
+        ) as e:
+            # Connection-level failures raise from rq.get() itself, so they never reach
+            # the status-code handling below - retry them with the same backoff as 5xx.
+            retry_count_connection = _handle_connection_error(
+                e, retry_count_connection, max_retries_connection, endpoint_path
+            )
+            continue
 
         # Handle 401 Unauthorized (retry up to max retries)
         if response.status_code == 401:
