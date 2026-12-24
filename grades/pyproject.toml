@@ -1,0 +1,4 @@
+[project]
+name = "grades"
+version = "0.1.0"
+description = "This connector syncs Grades.com businesses, reviews from Google and other review sites, and monthly review stats into your Fivetran destination."

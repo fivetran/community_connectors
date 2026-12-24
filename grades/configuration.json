@@ -1,0 +1,5 @@
+{
+  "api_key": "<YOUR_GRADES_API_KEY>",
+  "start_date": "<OPTIONAL_FIRST_REVIEW_DATE_YYYY_MM_DD>",
+  "lookback_days": "<OPTIONAL_LOOKBACK_DAYS_DEFAULT_30>"
+}
