@@ -41,7 +41,7 @@ This connector provides incremental data replication from Tulip Tables using the
 - Two-phase sync strategy: Efficient historical load (BOOTSTRAP) followed by incremental updates (INCREMENTAL)
 - Cursor-based pagination: Uses `_sequenceNumber` as primary cursor to avoid offset-based pagination overhead
 - Dynamic schema discovery: Automatically maps Tulip field types to warehouse column types
-- Late commit handling: 60-second lookback window on `_updatedAt` prevents data loss from concurrent updates
+- Late commit handling: Rechecks the last 60 seconds of `_updatedAt` values to pick up recent edits
 - Custom filtering: Supports Tulip API filter syntax to sync only relevant records
 - Automatic field optimization: Excludes tableLink fields to reduce database load on Tulip API
 - Workspace support: Can sync tables from workspace-scoped or instance-level endpoints
@@ -113,11 +113,13 @@ Refer to `def update()` function for implementation details.
 
 ### Phase 2: INCREMENTAL mode (ongoing updates)
 
-- Primary cursor: `_sequenceNumber > last_sequence`
-- Secondary filter: `_updatedAt > (last_updated_at - 60s)` (60-second lookback)
-- Sorts by `_sequenceNumber` in ascending order
-- The lookback window catches records that were committed after the previous sync's cursor update
-- Prevents infinite loops when multiple records share the same `_updatedAt` timestamp
+- If an update time is saved, the connector subtracts 60 seconds from it at the start of the sync. It requests records with `_updatedAt` strictly greater than this cutoff.
+- It reads records in ascending `_sequenceNumber` order. Each subsequent page keeps the same time filter and requests sequence numbers higher than the last one read.
+- On completion, it saves the highest update time seen and resets the sequence cursor to zero. This lets the next sync revisit earlier records.
+
+The overlap can miss an edit if records change between pages. For example, suppose you read lot 1 on the first page and someone edits it at 12:00:00 without changing its sequence number. If the newest update seen on a later page is 12:01:00, the next sync requests updates **after** 12:00:00. The edit to lot 1 falls exactly on the cutoff.
+
+To check a suspected miss, compare the record's ID, update time, and changed field in Tulip and the destination. Matching row counts alone won't reveal it.
 
 ### Checkpointing
 
@@ -152,8 +154,8 @@ The connector transforms Tulip Tables data through several stages:
 
 4. Two-phase sync (BOOTSTRAP and INCREMENTAL):
    - BOOTSTRAP: Filters by `_sequenceNumber > last_sequence` for efficient historical load
-   - INCREMENTAL: Filters by `_sequenceNumber > last_sequence` AND `_updatedAt > (last_updated_at - 60s)` to catch late commits
-   - Updates cursors (`last_sequence`, `last_updated_at`) after each batch is processed
+   - INCREMENTAL: Uses a fixed `_updatedAt` cutoff for the sync and advances `_sequenceNumber` between pages
+   - Checkpoints every 500 records. During an incremental sync, the checkpoint retains the starting update time and the last processed sequence number
    - Automatically transitions from BOOTSTRAP to INCREMENTAL when historical load completes
 
 Refer to the `def schema()`, `def _map_tulip_type_to_fivetran()`, `def generate_column_name()`, and `def _transform_record()` functions for implementation details.
